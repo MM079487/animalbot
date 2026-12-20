@@ -28,10 +28,10 @@ const ANNOUNCE = new Set(["takeoff", "cruising", "descending", "approach"])
 const AIRBORNE = new Set(["takeoff", "climbing", "level", "cruising", "descending", "approach"])
 
 const ANNOUNCE_TEXT = {
-  takeoff: (n) => `🛫 ${n} has taken off`,
-  cruising: (n) => `✈️ ${n} reached cruising altitude`,
-  descending: (n) => `📉 ${n} started its descent`,
-  approach: (n) => `🛬 ${n} is on approach`,
+  takeoff: (n) => `🛫 ${n} 已起飞`,
+  cruising: (n) => `✈️ ${n} 已到达巡航高度`,
+  descending: (n) => `📉 ${n} 开始下降`,
+  approach: (n) => `🛬 ${n} 正在进近`,
 }
 
 const trackers = new Map() // `${channelId}:${FLIGHT}` -> tracker
@@ -43,7 +43,7 @@ function formatDuration(ms) {
   const mins = Math.max(1, Math.round(ms / 60000))
   const h = Math.floor(mins / 60)
   const m = mins % 60
-  return h ? `${h}h ${String(m).padStart(2, "0")}m` : `${m}m`
+  return h ? `${h}小时${String(m).padStart(2, "0")}分钟` : `${m}分钟`
 }
 
 // ---------- sending ----------
@@ -77,7 +77,7 @@ function snapshot(t, aircraft, phase) {
 
 function notice(t, title, description, color = 0x7f8c8d) {
   const embed = new EmbedBuilder().setTitle(title).setDescription(description).setColor(color).setTimestamp()
-  if (t.source) embed.setFooter({ text: `Data: ${t.source}` })
+  if (t.source) embed.setFooter({ text: `数据来源：${t.source}` })
   return embed
 }
 
@@ -152,10 +152,10 @@ async function applyInitial(t, found) {
 
 function landedEmbed(t, ac, note) {
   const lines = []
-  if (t.airborneSince) lines.push(`Time in the air while tracked: ${formatDuration(Date.now() - t.airborneSince)}`)
+  if (t.airborneSince) lines.push(`跟踪期间的空中时间：${formatDuration(Date.now() - t.airborneSince)}`)
   if (note) lines.push(note)
   return api.buildFlightEmbed(snapshot(t, ac, "landed"), {
-    title: `✅ ${nameOf(t)} has landed`,
+    title: `✅ ${nameOf(t)} 已降落`,
     description: lines.join("\n") || undefined,
   })
 }
@@ -169,7 +169,7 @@ async function handleSighting(t, found) {
     await applyInitial(t, found)
     const meta = api.PHASES[t.phase]
     await post(t, api.buildFlightEmbed(snapshot(t, ac, t.phase), {
-      title: `📡 ${nameOf(t)} is now visible — ${meta.label}`,
+      title: `📡 ${nameOf(t)} 现已出现在雷达上 — ${meta.label}`,
     }))
     return
   }
@@ -199,7 +199,7 @@ async function handleSighting(t, found) {
   }
 
   if (regained) {
-    await post(t, api.buildFlightEmbed(snapshot(t, ac, t.phase), { title: `📡 ${nameOf(t)} — signal regained` }))
+    await post(t, api.buildFlightEmbed(snapshot(t, ac, t.phase), { title: `📡 ${nameOf(t)} — 信号已恢复` }))
   }
 
   if (confirmed) {
@@ -223,11 +223,11 @@ async function handleSighting(t, found) {
   if (regionChange && AIRBORNE.has(t.phase)) {
     const { from, to } = regionChange
     const title = to.name
-      ? `🌍 ${nameOf(t)} is entering ${to.name} airspace`
-      : `🌊 ${nameOf(t)} is now over international waters`
+      ? `🌍 ${nameOf(t)} 正进入${to.name}领空`
+      : `🌊 ${nameOf(t)} 现位于国际水域上空`
     await post(t, api.buildFlightEmbed(snapshot(t, ac, t.phase), {
       title,
-      description: `Previously over ${from.name || "international waters"}.`,
+      description: `此前位于${from.name || "国际水域"}上空。`,
       color: 0x3498db,
     }))
   }
@@ -243,7 +243,7 @@ async function handleMiss(t) {
     t.hasFlown && (t.phase === "approach" || (alt !== null && alt < 2500 && t.phase !== "takeoff" && t.phase !== "climbing"))
 
   if (wasLanding) {
-    await post(t, landedEmbed(t, t.lastAircraft, "Signal was lost at low altitude, so this is most likely a landing (aircraft transponders often drop out near the ground)."))
+    await post(t, landedEmbed(t, t.lastAircraft, "信号在低空丢失，很可能是已经降落（飞机应答机在接近地面时经常会掉线）。"))
     stopTracking(t.channelId, t.display)
     return
   }
@@ -251,11 +251,11 @@ async function handleMiss(t) {
   if (!t.lostNotified) {
     t.lostNotified = true
     await post(t, api.buildFlightEmbed(snapshot(t, t.lastAircraft, "lost"), {
-      title: `📡 ${nameOf(t)} — signal lost`,
-      description: `No data for ${formatDuration(silentFor)}. This is normal over oceans and remote areas. Showing the last known state; I'll keep watching.`,
+      title: `📡 ${nameOf(t)} — 信号丢失`,
+      description: `已有 ${formatDuration(silentFor)} 没有收到数据，这在海洋和偏远地区很正常。以下是最后已知的状态，我会继续监视。`,
     }))
   } else if (silentFor > GIVE_UP_AFTER_LOST_MS) {
-    await post(t, notice(t, `⏹️ Stopped tracking ${nameOf(t)}`, `No data for ${formatDuration(silentFor)}.`))
+    await post(t, notice(t, `⏹️ 已停止跟踪 ${nameOf(t)}`, `已有 ${formatDuration(silentFor)} 没有收到数据。`))
     stopTracking(t.channelId, t.display)
   }
 }
@@ -287,11 +287,11 @@ async function tick(t) {
 
   const age = Date.now() - t.startedAt
   if (!t.lastAircraft && age > MAX_WAIT_FOR_FLIGHT_MS) {
-    await post(t, notice(t, `⏹️ Stopped tracking ${t.display}`, `The flight never showed up on the radar within ${formatDuration(MAX_WAIT_FOR_FLIGHT_MS)}.`))
+    await post(t, notice(t, `⏹️ 已停止跟踪 ${t.display}`, `该航班在 ${formatDuration(MAX_WAIT_FOR_FLIGHT_MS)} 内一直没有出现在雷达上。`))
     return stopTracking(t.channelId, t.display)
   }
   if (age > MAX_TRACK_MS) {
-    await post(t, notice(t, `⏹️ Stopped tracking ${nameOf(t)}`, `Reached the ${formatDuration(MAX_TRACK_MS)} tracking limit.`))
+    await post(t, notice(t, `⏹️ 已停止跟踪 ${nameOf(t)}`, `已达到 ${formatDuration(MAX_TRACK_MS)} 的跟踪时限。`))
     return stopTracking(t.channelId, t.display)
   }
   if (t.stopped) return
@@ -331,14 +331,14 @@ async function startTracking(client, { guildId, channelId, userId, parsed, calls
       await applyInitial(t, found)
       const meta = api.PHASES[t.phase]
       embed = api.buildFlightEmbed(snapshot(t, found.aircraft, t.phase), {
-        title: `📡 Now tracking ${nameOf(t)} — ${meta.label}`,
-        description: "I'll post here when it takes off, enters another country's airspace, reaches cruise, descends, and lands.",
+        title: `📡 开始跟踪 ${nameOf(t)} — ${meta.label}`,
+        description: "起飞、进入其他国家领空、到达巡航高度、开始下降和降落时，我会在这里发布更新。",
       })
     } else {
       embed = notice(
         t,
-        `⏳ Tracking ${t.display}`,
-        `That flight isn't visible on the radar yet (not departed, transponder off, or out of receiver range). I'll start posting as soon as it shows up, and I'll wait up to ${formatDuration(MAX_WAIT_FOR_FLIGHT_MS)}.`,
+        `⏳ 正在跟踪 ${t.display}`,
+        `雷达上暂时看不到该航班（可能尚未起飞、应答机未开启，或不在接收范围内）。它一出现我就会开始发布更新，最多等待 ${formatDuration(MAX_WAIT_FOR_FLIGHT_MS)}。`,
         0x3498db,
       )
     }

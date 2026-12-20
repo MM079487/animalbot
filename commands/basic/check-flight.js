@@ -20,7 +20,7 @@ module.exports = {
     const parsed = flights.parseFlightInput(interaction.options.getString("flight_number", true))
     if (!parsed) {
       return interaction.reply({
-        embeds: [errorEmbed("That doesn't look like a flight number", "Try something like `MH370`, `SQ318` or `AK6123`.")],
+        embeds: [errorEmbed("这看起来不像航班号", "请试试类似 `MH370`、`SQ318` 或 `AK6123` 的格式。")],
         ephemeral: true,
       })
     }
@@ -32,8 +32,8 @@ module.exports = {
       if (!callsigns.length) {
         return interaction.editReply({
           embeds: [errorEmbed(
-            `Couldn't work out the callsign for ${parsed.display}`,
-            `I don't know airline \`${parsed.airline}\`. Try the airline's 3-letter ICAO callsign instead, e.g. \`MAS370\` for MH370.`
+            `无法确定 ${parsed.display} 的呼号`,
+            `我不认识航空公司代码 \`${parsed.airline}\`。请改用该航空公司的 3 字母 ICAO 呼号，例如 MH370 对应 \`MAS370\`。`
           )],
         })
       }
@@ -52,11 +52,11 @@ module.exports = {
       if (!found) {
         return interaction.editReply({
           embeds: [errorEmbed(
-            `No live data for ${parsed.display}`,
-            `Nothing is broadcasting the callsign \`${callsigns.join("` / `")}\` right now.\n\n` +
-              "• The flight may not have departed yet, or has already landed and switched off.\n" +
-              "• It may be out of range of ground receivers (common over oceans).\n" +
-              "• Some airlines use a callsign that differs from the flight number. If you know it, enter that instead."
+            `暂无 ${parsed.display} 的实时数据`,
+            `目前没有任何飞机在广播呼号 \`${callsigns.join("` / `")}\`。\n\n` +
+              "• 该航班可能尚未起飞，或已经降落并关闭了应答机。\n" +
+              "• 它可能不在地面接收站的覆盖范围内（海洋上空很常见）。\n" +
+              "• 有些航空公司使用的呼号与航班号不同。如果你知道呼号，请直接输入呼号。"
           )],
         })
       }
@@ -87,7 +87,7 @@ module.exports = {
       if (err.sourceFailure) {
         console.error("/check-flight:", err.message)
         return interaction.editReply({
-          embeds: [errorEmbed("Flight data is unavailable right now", "The free flight-data services didn't respond. Try again in a minute.")],
+          embeds: [errorEmbed("目前无法获取航班数据", "免费的航班数据服务没有响应，请一分钟后再试。")],
         })
       }
       throw err // the interaction handler logs it and replies with a generic error

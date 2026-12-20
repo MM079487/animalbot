@@ -23,18 +23,18 @@ module.exports = {
 
   async execute(interaction, client) {
     if (!interaction.inGuild()) {
-      return interaction.reply({ content: "Use this in a server.", ephemeral: true })
+      return interaction.reply({ content: "请在服务器中使用此命令。", ephemeral: true })
     }
     // Discord hides the command from non-admins by default, but server owners can override that,
     // so check again here.
     if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
-      return interaction.reply({ embeds: [embed("Admins only", "Only server admins can track flights.")], ephemeral: true })
+      return interaction.reply({ embeds: [embed("仅限管理员", "只有服务器管理员可以跟踪航班。")], ephemeral: true })
     }
 
     const parsed = flights.parseFlightInput(interaction.options.getString("flight_number", true))
     if (!parsed) {
       return interaction.reply({
-        embeds: [embed("That doesn't look like a flight number", "Try something like `MH370`, `SQ318` or `AK6123`.")],
+        embeds: [embed("这看起来不像航班号", "请试试类似 `MH370`、`SQ318` 或 `AK6123` 的格式。")],
         ephemeral: true,
       })
     }
@@ -43,8 +43,8 @@ module.exports = {
       const stopped = tracker.stopTracking(interaction.channelId, parsed.display)
       return interaction.reply({
         embeds: [stopped
-          ? embed("⏹️ Stopped tracking", `No more updates for ${parsed.display} in this channel.`, "Grey")
-          : embed("Not tracking that flight", `${parsed.display} isn't being tracked in this channel.`)],
+          ? embed("⏹️ 已停止跟踪", `本频道不会再收到 ${parsed.display} 的更新。`, "Grey")
+          : embed("没有在跟踪该航班", `本频道没有在跟踪 ${parsed.display}。`)],
         ephemeral: !stopped,
       })
     }
@@ -53,7 +53,7 @@ module.exports = {
     const perms = interaction.appPermissions
     if (perms && !perms.has([PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks])) {
       return interaction.reply({
-        embeds: [embed("I can't post here", "I need the **Send Messages** and **Embed Links** permissions in this channel to post flight updates.")],
+        embeds: [embed("我无法在这里发言", "我需要在本频道拥有**发送消息**和**嵌入链接**权限，才能发布航班更新。")],
         ephemeral: true,
       })
     }
@@ -65,8 +65,8 @@ module.exports = {
       if (!callsigns.length) {
         return interaction.editReply({
           embeds: [embed(
-            `Couldn't work out the callsign for ${parsed.display}`,
-            `I don't know airline \`${parsed.airline}\`. Try the airline's 3-letter ICAO callsign instead, e.g. \`MAS370\` for MH370.`
+            `无法确定 ${parsed.display} 的呼号`,
+            `我不认识航空公司代码 \`${parsed.airline}\`。请改用该航空公司的 3 字母 ICAO 呼号，例如 MH370 对应 \`MAS370\`。`
           )],
         })
       }
@@ -81,12 +81,12 @@ module.exports = {
 
       if (result.status === "duplicate") {
         return interaction.editReply({
-          embeds: [embed("Already tracking", `${parsed.display} is already being tracked in this channel. Use \`stop: true\` to stop it.`)],
+          embeds: [embed("已在跟踪", `本频道已经在跟踪 ${parsed.display}。可使用 \`stop: true\` 停止跟踪。`)],
         })
       }
       if (result.status === "limit") {
         return interaction.editReply({
-          embeds: [embed("Too many flights tracked", `At most ${tracker.MAX_PER_GUILD} flights can be tracked per server at once. Stop one with \`/track-flight stop: true\` first.`)],
+          embeds: [embed("跟踪的航班太多", `每个服务器最多同时跟踪 ${tracker.MAX_PER_GUILD} 个航班。请先用 \`/track-flight stop: true\` 停止一个。`)],
         })
       }
 
@@ -95,7 +95,7 @@ module.exports = {
       if (err.sourceFailure) {
         console.error("/track-flight:", err.message)
         return interaction.editReply({
-          embeds: [embed("Flight data is unavailable right now", "The free flight-data services didn't respond, so tracking wasn't started. Try again in a minute.")],
+          embeds: [embed("目前无法获取航班数据", "免费的航班数据服务没有响应，因此没有开始跟踪。请一分钟后再试。")],
         })
       }
       throw err

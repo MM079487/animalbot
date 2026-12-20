@@ -259,23 +259,23 @@ function classify(a, prev = null) {
 }
 
 const PHASES = {
-  ground: { emoji: "🅿️", label: "On the ground", color: 0x95a5a6 },
-  takeoff: { emoji: "🛫", label: "Taking off", color: 0x2ecc71 },
-  climbing: { emoji: "📈", label: "Climbing", color: 0x3498db },
-  cruising: { emoji: "✈️", label: "Cruising", color: 0x1abc9c },
-  level: { emoji: "➡️", label: "In level flight", color: 0x3498db },
-  descending: { emoji: "📉", label: "Descending", color: 0xf1c40f },
-  approach: { emoji: "🛬", label: "Approaching / landing", color: 0xe67e22 },
-  unknown: { emoji: "❓", label: "Airborne (altitude unknown)", color: 0x7f8c8d },
-  landed: { emoji: "✅", label: "Landed", color: 0x9b59b6 },
-  lost: { emoji: "📡", label: "Signal lost", color: 0xe74c3c },
+  ground: { emoji: "🅿️", label: "地面", color: 0x95a5a6 },
+  takeoff: { emoji: "🛫", label: "起飞中", color: 0x2ecc71 },
+  climbing: { emoji: "📈", label: "爬升中", color: 0x3498db },
+  cruising: { emoji: "✈️", label: "巡航中", color: 0x1abc9c },
+  level: { emoji: "➡️", label: "平飞中", color: 0x3498db },
+  descending: { emoji: "📉", label: "下降中", color: 0xf1c40f },
+  approach: { emoji: "🛬", label: "进近 / 降落中", color: 0xe67e22 },
+  unknown: { emoji: "❓", label: "飞行中（高度未知）", color: 0x7f8c8d },
+  landed: { emoji: "✅", label: "已降落", color: 0x9b59b6 },
+  lost: { emoji: "📡", label: "信号丢失", color: 0xe74c3c },
 }
 
 function groundDetail(a) {
   const gs = num(a.gs)
-  if (gs !== null && gs >= RUNWAY_SPEED_KT) return "Rolling on the runway (takeoff or landing roll)"
-  if (gs !== null && gs >= TAXI_SPEED_KT) return "Taxiing"
-  return "Stationary (parked or holding)"
+  if (gs !== null && gs >= RUNWAY_SPEED_KT) return "在跑道上滑跑（起飞或降落滑跑）"
+  if (gs !== null && gs >= TAXI_SPEED_KT) return "滑行中"
+  return "静止（停靠或等待）"
 }
 
 // ============================================================
@@ -302,7 +302,7 @@ async function reverseCountry(lat, lon) {
     lon: String(lon),
     zoom: "3",
     addressdetails: "1",
-    "accept-language": "en",
+    "accept-language": "zh-CN",
   }).toString()
 
   const json = await getJson(url.toString(), "nominatim", 1100)
@@ -352,25 +352,25 @@ async function fetchRoute(callsign, lat, lon) {
 const fmtInt = (n) => Math.round(n).toLocaleString("en-US")
 
 function cardinal(deg) {
-  return ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(deg / 45) % 8]
+  return ["北", "东北", "东", "东南", "南", "西南", "西", "西北"][Math.round(deg / 45) % 8]
 }
 
 function fmtAltitude(a) {
-  if (a.alt_baro === "ground") return "On the ground"
+  if (a.alt_baro === "ground") return "地面"
   const alt = altitudeFt(a)
-  if (alt === null) return "Not reported"
-  return `${fmtInt(alt)} ft (${fmtInt(alt * 0.3048)} m)`
+  if (alt === null) return "未报告"
+  return `${fmtInt(alt)} 英尺 (${fmtInt(alt * 0.3048)} 米)`
 }
 
 function fmtRate(rate) {
-  if (Math.abs(rate) < 100) return "Level"
-  return `${rate > 0 ? "▲ +" : "▼ "}${fmtInt(rate)} ft/min`
+  if (Math.abs(rate) < 100) return "平飞"
+  return `${rate > 0 ? "▲ +" : "▼ "}${fmtInt(rate)} 英尺/分钟`
 }
 
 function fmtAge(sec) {
-  if (sec < 90) return `${Math.round(sec)}s ago`
-  if (sec < 5400) return `${Math.round(sec / 60)} min ago`
-  return `${(sec / 3600).toFixed(1)} h ago`
+  if (sec < 90) return `${Math.round(sec)} 秒前`
+  if (sec < 5400) return `${Math.round(sec / 60)} 分钟前`
+  return `${(sec / 3600).toFixed(1)} 小时前`
 }
 
 /**
@@ -394,42 +394,42 @@ function buildFlightEmbed(info, opts = {}) {
   if (a) {
     const age = num(a.seen_pos) ?? num(a.seen)
     if (age !== null && age > STALE_POSITION_SEC) {
-      lines.push(`⚠️ Last position update was ${fmtAge(age)}, so this may be out of date.`)
+      lines.push(`⚠️ 最后一次位置更新是 ${fmtAge(age)}，数据可能已过时。`)
     }
 
     const fields = []
-    if (a.alt_baro === "ground") fields.push({ name: "Status", value: groundDetail(a), inline: false })
-    fields.push({ name: "Altitude", value: fmtAltitude(a), inline: true })
+    if (a.alt_baro === "ground") fields.push({ name: "状态", value: groundDetail(a), inline: false })
+    fields.push({ name: "高度", value: fmtAltitude(a), inline: true })
 
     const gs = num(a.gs)
-    fields.push({ name: "Ground speed", value: gs === null ? "—" : `${fmtInt(gs)} kt (${fmtInt(gs * 1.852)} km/h)`, inline: true })
+    fields.push({ name: "地速", value: gs === null ? "—" : `${fmtInt(gs)} 节 (${fmtInt(gs * 1.852)} 公里/小时)`, inline: true })
 
     const rate = num(a.baro_rate) ?? num(a.geom_rate)
-    if (a.alt_baro !== "ground") fields.push({ name: "Vertical rate", value: rate === null ? "—" : fmtRate(rate), inline: true })
+    if (a.alt_baro !== "ground") fields.push({ name: "垂直速度", value: rate === null ? "—" : fmtRate(rate), inline: true })
 
     const track = num(a.track)
-    if (track !== null) fields.push({ name: "Heading", value: `${Math.round(track)}° ${cardinal(track)}`, inline: true })
+    if (track !== null) fields.push({ name: "航向", value: `${Math.round(track)}° ${cardinal(track)}`, inline: true })
 
     const lat = num(a.lat)
     const lon = num(a.lon)
     if (lat !== null && lon !== null) {
       fields.push({
-        name: "Position",
+        name: "位置",
         value: `[${lat.toFixed(3)}, ${lon.toFixed(3)}](https://www.google.com/maps?q=${lat},${lon})`,
         inline: true,
       })
     }
-    if (region) fields.push({ name: "Over", value: region.name || "International waters", inline: true })
+    if (region) fields.push({ name: "所在地区", value: region.name || "国际水域", inline: true })
 
     const aircraftBits = [a.t, a.r].filter(Boolean)
-    if (aircraftBits.length) fields.push({ name: "Aircraft", value: aircraftBits.join(" • "), inline: true })
-    if (route) fields.push({ name: "Route (estimated)", value: route, inline: false })
+    if (aircraftBits.length) fields.push({ name: "飞机", value: aircraftBits.join(" • "), inline: true })
+    if (route) fields.push({ name: "航线（估算）", value: route, inline: false })
 
     embed.addFields(fields)
   }
 
   if (lines.length) embed.setDescription(lines.join("\n"))
-  if (source) embed.setFooter({ text: `Data: ${source}` })
+  if (source) embed.setFooter({ text: `数据来源：${source}` })
   return embed
 }
 
