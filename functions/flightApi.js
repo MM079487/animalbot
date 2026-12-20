@@ -1,0 +1,448 @@
+// Flight lookup helpers shared by /check-flight and /track-flight.
+//
+// Data comes from free, keyless ADS-B aggregators that all speak the same "readsb v2" JSON:
+//   - airplanes.live  (primary: 1 request/second, non-commercial use)
+//   - adsb.lol        (fallback: about 500 requests/day per IP without a key)
+// Country-under-the-aircraft comes from OpenStreetMap Nominatim (max 1 request/second),
+// and the route (origin -> destination) from adsb.lol's free routeset endpoint (best effort).
+//
+// Aircraft are looked up by ICAO *callsign* (e.g. MAS370), which is what the transponder
+// broadcasts. People type IATA flight numbers (MH370), so we convert MH -> MAS first.
+
+const { EmbedBuilder } = require("discord.js")
+
+const USER_AGENT = "animalbot-discord-bot/1.0 (flight status command)"
+
+const SOURCES = [
+  { name: "airplanes.live", base: "https://api.airplanes.live/v2", gapMs: 1100 },
+  { name: "adsb.lol", base: "https://api.adsb.lol/v2", gapMs: 1100 },
+]
+
+const OPENFLIGHTS_AIRLINES_URL =
+  "https://raw.githubusercontent.com/jpatokal/openflights/master/data/airlines.dat"
+
+// ---- Thresholds used to decide what the aircraft is doing ----
+const LOW_ALT_FT = 3000        // below this and airborne: just took off or on approach
+const CRUISE_ALT_FT = 20000    // at/above this and roughly level: cruising
+const LEVEL_OFF_ALT_FT = 10000 // level between LOW_ALT and CRUISE_ALT: cruising above this, "level flight" below
+const VERTICAL_RATE_FPM = 300  // |rate| above this counts as climbing / descending
+const CRUISE_DESCENT_FPM = 800 // while cruising, only a descent faster than this ends the cruise
+const RUNWAY_SPEED_KT = 40     // on the ground and faster than this: rolling on the runway
+const TAXI_SPEED_KT = 3        // on the ground and faster than this: taxiing
+const STALE_POSITION_SEC = 120 // warn in the embed when the last position is older than this
+
+// Common IATA -> ICAO airline codes so most lookups need no network call.
+// Anything missing falls back to the OpenFlights airline list.
+const IATA_TO_ICAO = {
+  // Malaysia / Singapore / Southeast Asia
+  MH: "MAS", AK: "AXM", D7: "XAX", FY: "FFM", OD: "MXD", SQ: "SIA", TR: "TGW", "3K": "JSA", MI: "SLK",
+  BI: "RBA", TG: "THA", FD: "AIQ", SL: "TLM", VZ: "TVJ", DD: "NOK", GA: "GIA", JT: "LNI", ID: "BTK",
+  QZ: "AWQ", VN: "HVN", VJ: "VJC", PR: "PAL", "5J": "CEB",
+  // North Asia / Oceania
+  CX: "CPA", HX: "CRK", UO: "HKE", CI: "CAL", BR: "EVA", JL: "JAL", NH: "ANA", KE: "KAL", OZ: "AAR",
+  CA: "CCA", MU: "CES", CZ: "CSN", HU: "CHH", ZH: "CSZ", "3U": "CSC", MF: "CXA", QF: "QFA", JQ: "JST",
+  NZ: "ANZ", VA: "VOZ",
+  // India / Middle East / Africa
+  AI: "AIC", "6E": "IGO", EK: "UAE", QR: "QTR", EY: "ETD", SV: "SVA", MS: "MSR", ET: "ETH", SA: "SAA",
+  // Europe
+  BA: "BAW", LH: "DLH", AF: "AFR", KL: "KLM", TK: "THY", LX: "SWR", OS: "AUA", AY: "FIN", IB: "IBE",
+  TP: "TAP", AZ: "ITY", SK: "SAS", EI: "EIN", SU: "AFL",
+  // Americas
+  UA: "UAL", AA: "AAL", DL: "DAL", AC: "ACA", WN: "SWA", B6: "JBU", AS: "ASA", NK: "NKS", F9: "FFT",
+  // Cargo
+  FX: "FDX", "5X": "UPS",
+}
+
+// ============================================================
+// Request plumbing (timeouts + spacing so we respect each API's rate limit)
+// ============================================================
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const queues = new Map()
+const lastRun = new Map()
+
+// Runs `task` after any earlier task with the same key, at least `gapMs` after the previous one started.
+function throttled(key, gapMs, task) {
+  const previous = queues.get(key) || Promise.resolve()
+  const run = previous.then(async () => {
+    const wait = (lastRun.get(key) || 0) + gapMs - Date.now()
+    if (wait > 0) await sleep(wait)
+    lastRun.set(key, Date.now())
+    return task()
+  })
+  queues.set(key, run.catch(() => {}))
+  return run
+}
+
+function getJson(url, queueKey, gapMs, init = {}) {
+  return throttled(queueKey, gapMs, async () => {
+    const res = await fetch(url, {
+      ...init,
+      headers: { "User-Agent": USER_AGENT, Accept: "application/json", ...(init.headers || {}) },
+      signal: AbortSignal.timeout(10000),
+    })
+    if (!res.ok) {
+      const err = new Error(`HTTP ${res.status}`)
+      err.status = res.status
+      throw err
+    }
+    return res.json()
+  })
+}
+
+// ============================================================
+// Flight number -> callsign
+// ============================================================
+
+/** "mh 370" -> { display: "MH370", airline: "MH", ident: "370", kind: "iata" }, or null if it isn't a flight number. */
+function parseFlightInput(raw) {
+  const s = String(raw || "").toUpperCase().replace(/[\s\-_]/g, "")
+  let m = s.match(/^([A-Z]{3})0*(\d{1,4}[A-Z]{0,2})$/)
+  if (m) return { display: s, airline: m[1], ident: m[2], kind: "icao" }
+  // IATA airline codes are 2 characters with at least one letter (MH, 6E, 3K), never two digits.
+  m = s.match(/^((?=[A-Z0-9]*[A-Z])[A-Z0-9]{2})0*(\d{1,4}[A-Z]{0,2})$/)
+  if (m) return { display: s, airline: m[1], ident: m[2], kind: "iata" }
+  return null
+}
+
+function parseCsvLine(line) {
+  const out = []
+  let cur = ""
+  let quoted = false
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i]
+    if (quoted) {
+      if (c === '"') {
+        if (line[i + 1] === '"') { cur += '"'; i++ } else quoted = false
+      } else cur += c
+    } else if (c === '"') quoted = true
+    else if (c === ",") { out.push(cur); cur = "" }
+    else cur += c
+  }
+  out.push(cur)
+  return out
+}
+
+let airlineDbPromise = null
+
+// Lazy, cached IATA -> [ICAO,...] map of active airlines from OpenFlights.
+function loadAirlineDb() {
+  if (!airlineDbPromise) {
+    airlineDbPromise = (async () => {
+      const res = await fetch(OPENFLIGHTS_AIRLINES_URL, {
+        headers: { "User-Agent": USER_AGENT },
+        signal: AbortSignal.timeout(15000),
+      })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const map = new Map()
+      for (const line of (await res.text()).split("\n")) {
+        // id, name, alias, iata, icao, callsign, country, active
+        const f = parseCsvLine(line)
+        if (f.length < 8) continue
+        const iata = f[3].trim()
+        const icao = f[4].trim()
+        if (f[7].trim() !== "Y" || !/^[A-Z0-9]{2}$/.test(iata) || !/^[A-Z]{3}$/.test(icao)) continue
+        if (!map.has(iata)) map.set(iata, [])
+        map.get(iata).push(icao)
+      }
+      return map
+    })().catch((err) => {
+      airlineDbPromise = null // try again next time
+      throw err
+    })
+  }
+  return airlineDbPromise
+}
+
+/** Callsigns worth trying for this input (usually one). */
+async function resolveCallsigns(parsed) {
+  if (parsed.kind === "icao") return [parsed.airline + parsed.ident]
+
+  const known = IATA_TO_ICAO[parsed.airline]
+  if (known) return [known + parsed.ident]
+
+  try {
+    const db = await loadAirlineDb()
+    return (db.get(parsed.airline) || []).slice(0, 3).map((icao) => icao + parsed.ident)
+  } catch (err) {
+    console.error("Airline lookup failed:", err.message)
+    return []
+  }
+}
+
+// ============================================================
+// Live aircraft data
+// ============================================================
+
+const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null)
+
+function pickBest(list) {
+  if (!list.length) return null
+  const hasPos = (a) => num(a.lat) !== null && num(a.lon) !== null
+  return [...list].sort((a, b) => {
+    if (hasPos(a) !== hasPos(b)) return hasPos(a) ? -1 : 1
+    return (num(a.seen) ?? 9999) - (num(b.seen) ?? 9999)
+  })[0]
+}
+
+/**
+ * Looks a callsign up. Resolves { source, aircraft } where aircraft is null when nothing is broadcasting
+ * that callsign. Throws (err.sourceFailure = true) only when no data source could be reached.
+ * The fallback source has a small daily quota, so it is only asked about empty results on request.
+ */
+async function fetchAircraft(callsign, { fallbackOnEmpty = false } = {}) {
+  let lastErr = null
+  let reached = 0
+  for (const src of SOURCES) {
+    try {
+      const json = await getJson(`${src.base}/callsign/${encodeURIComponent(callsign)}`, src.name, src.gapMs)
+      reached++
+      const list = Array.isArray(json?.ac) ? json.ac : Array.isArray(json?.aircraft) ? json.aircraft : []
+      const aircraft = pickBest(list.filter((a) => String(a.flight || "").trim().toUpperCase() === callsign))
+      if (aircraft) return { source: src.name, aircraft }
+      if (!fallbackOnEmpty) return { source: src.name, aircraft: null }
+    } catch (err) {
+      lastErr = err
+    }
+  }
+  if (!reached) {
+    const err = new Error(`flight data unavailable (${lastErr?.message})`)
+    err.sourceFailure = true
+    throw err
+  }
+  return { source: SOURCES[0].name, aircraft: null }
+}
+
+// ============================================================
+// What is the aircraft doing?
+// ============================================================
+
+/** Altitude in feet (0 on the ground), or null when the aircraft doesn't report one. */
+function altitudeFt(a) {
+  if (!a) return null
+  if (a.alt_baro === "ground") return 0
+  return num(a.alt_baro) ?? num(a.alt_geom)
+}
+
+/**
+ * ground | takeoff | climbing | cruising | level | descending | approach | unknown
+ * `prev` is the previous phase; it stops the status flickering when the vertical rate is near zero.
+ */
+function classify(a, prev = null) {
+  if (a.alt_baro === "ground") return "ground"
+
+  const alt = altitudeFt(a)
+  if (alt === null) return "unknown"
+
+  const rate = num(a.baro_rate) ?? num(a.geom_rate)
+  const climbing = rate !== null && rate > VERTICAL_RATE_FPM
+  const sinking = rate !== null && rate < -VERTICAL_RATE_FPM
+
+  if (alt < LOW_ALT_FT) {
+    if (sinking) return "approach"
+    if (climbing) return "takeoff"
+    if (prev === "approach" || prev === "descending") return "approach"
+    if (prev === "ground" || prev === "takeoff") return "takeoff"
+    return "level"
+  }
+
+  // Already cruising: ignore step climbs and small bumps, only a real descent ends the cruise.
+  if (prev === "cruising" && alt >= CRUISE_ALT_FT) {
+    return rate !== null && rate < -CRUISE_DESCENT_FPM ? "descending" : "cruising"
+  }
+
+  if (climbing) return "climbing"
+  if (sinking) return "descending"
+  if (alt >= CRUISE_ALT_FT) return "cruising"
+  if (prev === "climbing" || prev === "descending") return prev
+  return alt >= LEVEL_OFF_ALT_FT ? "cruising" : "level"
+}
+
+const PHASES = {
+  ground: { emoji: "🅿️", label: "On the ground", color: 0x95a5a6 },
+  takeoff: { emoji: "🛫", label: "Taking off", color: 0x2ecc71 },
+  climbing: { emoji: "📈", label: "Climbing", color: 0x3498db },
+  cruising: { emoji: "✈️", label: "Cruising", color: 0x1abc9c },
+  level: { emoji: "➡️", label: "In level flight", color: 0x3498db },
+  descending: { emoji: "📉", label: "Descending", color: 0xf1c40f },
+  approach: { emoji: "🛬", label: "Approaching / landing", color: 0xe67e22 },
+  unknown: { emoji: "❓", label: "Airborne (altitude unknown)", color: 0x7f8c8d },
+  landed: { emoji: "✅", label: "Landed", color: 0x9b59b6 },
+  lost: { emoji: "📡", label: "Signal lost", color: 0xe74c3c },
+}
+
+function groundDetail(a) {
+  const gs = num(a.gs)
+  if (gs !== null && gs >= RUNWAY_SPEED_KT) return "Rolling on the runway (takeoff or landing roll)"
+  if (gs !== null && gs >= TAXI_SPEED_KT) return "Taxiing"
+  return "Stationary (parked or holding)"
+}
+
+// ============================================================
+// Where is it? (country below the aircraft, route)
+// ============================================================
+
+function distanceKm(a, b) {
+  const rad = Math.PI / 180
+  const dLat = (b.lat - a.lat) * rad
+  const dLon = (b.lon - a.lon) * rad
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin(dLon / 2) ** 2
+  return 2 * 6371 * Math.asin(Math.sqrt(h))
+}
+
+/**
+ * Country under a position: { code, name }. { code: null, name: null } means open sea / no country.
+ * Throws on network errors so callers can keep their previous answer instead of guessing.
+ */
+async function reverseCountry(lat, lon) {
+  const url = new URL("https://nominatim.openstreetmap.org/reverse")
+  url.search = new URLSearchParams({
+    format: "jsonv2",
+    lat: String(lat),
+    lon: String(lon),
+    zoom: "3",
+    addressdetails: "1",
+    "accept-language": "en",
+  }).toString()
+
+  const json = await getJson(url.toString(), "nominatim", 1100)
+  if (json?.error) return { code: null, name: null } // "Unable to geocode" = nothing but sea here
+  const country = json?.address?.country
+  if (!country) return { code: null, name: null }
+  return { code: String(json.address.country_code || country).toUpperCase(), name: country }
+}
+
+const routeCache = new Map() // callsign -> { value, expires }
+
+/** Best-effort origin -> destination guess, e.g. "KUL Kuala Lumpur → SIN Singapore". Null when unknown. */
+async function fetchRoute(callsign, lat, lon) {
+  const cached = routeCache.get(callsign)
+  if (cached && cached.expires > Date.now()) return cached.value
+
+  let value = null
+  let ttl = 30 * 60 * 1000
+  try {
+    const json = await getJson("https://api.adsb.lol/api/0/routeset", "adsb.lol-route", 1100, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ planes: [{ callsign, lat, lng: lon }] }),
+    })
+    const item = Array.isArray(json) ? json[0] : json
+    const codes = String(item?._airport_codes_iata || "").split("-").filter((c) => /^[A-Z]{3}$/.test(c))
+    if (codes.length >= 2 && item.plausible !== false && item.plausible !== 0) {
+      const airports = Array.isArray(item._airports) && item._airports.length === codes.length ? item._airports : null
+      value = codes
+        .map((code, i) => {
+          const where = airports?.[i]?.location || airports?.[i]?.name
+          return where ? `${code} ${where}` : code
+        })
+        .join(" → ")
+    }
+  } catch (err) {
+    ttl = 5 * 60 * 1000 // don't hammer a failing endpoint
+  }
+  routeCache.set(callsign, { value, expires: Date.now() + ttl })
+  return value
+}
+
+// ============================================================
+// Embed
+// ============================================================
+
+const fmtInt = (n) => Math.round(n).toLocaleString("en-US")
+
+function cardinal(deg) {
+  return ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(deg / 45) % 8]
+}
+
+function fmtAltitude(a) {
+  if (a.alt_baro === "ground") return "On the ground"
+  const alt = altitudeFt(a)
+  if (alt === null) return "Not reported"
+  return `${fmtInt(alt)} ft (${fmtInt(alt * 0.3048)} m)`
+}
+
+function fmtRate(rate) {
+  if (Math.abs(rate) < 100) return "Level"
+  return `${rate > 0 ? "▲ +" : "▼ "}${fmtInt(rate)} ft/min`
+}
+
+function fmtAge(sec) {
+  if (sec < 90) return `${Math.round(sec)}s ago`
+  if (sec < 5400) return `${Math.round(sec / 60)} min ago`
+  return `${(sec / 3600).toFixed(1)} h ago`
+}
+
+/**
+ * info: { aircraft, phase, callsign, display, region, route, source }
+ *   region: null = unknown, { code: null, name: null } = open sea, { code, name } = a country
+ * opts: { title, description, color }
+ */
+function buildFlightEmbed(info, opts = {}) {
+  const { aircraft: a, phase, callsign, display, region, route, source } = info
+  const meta = PHASES[phase] || PHASES.unknown
+  const name = display && display !== callsign ? `${display} (${callsign})` : callsign
+
+  const embed = new EmbedBuilder()
+    .setColor(opts.color ?? meta.color)
+    .setTitle(opts.title ?? `${meta.emoji} ${name} — ${meta.label}`)
+    .setTimestamp()
+
+  const lines = []
+  if (opts.description) lines.push(opts.description)
+
+  if (a) {
+    const age = num(a.seen_pos) ?? num(a.seen)
+    if (age !== null && age > STALE_POSITION_SEC) {
+      lines.push(`⚠️ Last position update was ${fmtAge(age)}, so this may be out of date.`)
+    }
+
+    const fields = []
+    if (a.alt_baro === "ground") fields.push({ name: "Status", value: groundDetail(a), inline: false })
+    fields.push({ name: "Altitude", value: fmtAltitude(a), inline: true })
+
+    const gs = num(a.gs)
+    fields.push({ name: "Ground speed", value: gs === null ? "—" : `${fmtInt(gs)} kt (${fmtInt(gs * 1.852)} km/h)`, inline: true })
+
+    const rate = num(a.baro_rate) ?? num(a.geom_rate)
+    if (a.alt_baro !== "ground") fields.push({ name: "Vertical rate", value: rate === null ? "—" : fmtRate(rate), inline: true })
+
+    const track = num(a.track)
+    if (track !== null) fields.push({ name: "Heading", value: `${Math.round(track)}° ${cardinal(track)}`, inline: true })
+
+    const lat = num(a.lat)
+    const lon = num(a.lon)
+    if (lat !== null && lon !== null) {
+      fields.push({
+        name: "Position",
+        value: `[${lat.toFixed(3)}, ${lon.toFixed(3)}](https://www.google.com/maps?q=${lat},${lon})`,
+        inline: true,
+      })
+    }
+    if (region) fields.push({ name: "Over", value: region.name || "International waters", inline: true })
+
+    const aircraftBits = [a.t, a.r].filter(Boolean)
+    if (aircraftBits.length) fields.push({ name: "Aircraft", value: aircraftBits.join(" • "), inline: true })
+    if (route) fields.push({ name: "Route (estimated)", value: route, inline: false })
+
+    embed.addFields(fields)
+  }
+
+  if (lines.length) embed.setDescription(lines.join("\n"))
+  if (source) embed.setFooter({ text: `Data: ${source}` })
+  return embed
+}
+
+module.exports = {
+  parseFlightInput,
+  resolveCallsigns,
+  fetchAircraft,
+  classify,
+  altitudeFt,
+  reverseCountry,
+  fetchRoute,
+  distanceKm,
+  buildFlightEmbed,
+  PHASES,
+  STALE_POSITION_SEC,
+}
