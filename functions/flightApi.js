@@ -141,6 +141,9 @@ function parseFlightInput(raw) {
   // IATA airline codes are 2 characters with at least one letter (MH, 6E, 3K), never two digits.
   m = s.match(/^((?=[A-Z0-9]*[A-Z])[A-Z0-9]{2})0*(\d{1,4}[A-Z]{0,2})$/)
   if (m) return { display: s, airline: m[1], ident: m[2], kind: "iata" }
+  // Anything else that looks like a callsign is used exactly as typed: military and government flights
+  // (TEGUH02, FORTE11, RCH123, NAVY1), private and cargo callsigns. 3-8 letters/digits with at least one of each.
+  if (/^(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{3,8}$/.test(s)) return { display: s, airline: null, ident: null, kind: "callsign" }
   return null
 }
 
@@ -192,18 +195,27 @@ function loadAirlineDb() {
 
 /** Callsigns worth trying for this input (usually one). */
 async function resolveCallsigns(parsed) {
-  if (parsed.kind === "icao") return [parsed.airline + parsed.ident]
+  const raw = parsed.display // exactly what was typed, minus spaces and dashes
 
+  // A callsign typed directly is looked up as typed. Leading zeros can matter (TEGUH02, RCH012).
+  if (parsed.kind === "callsign") return [raw]
+  if (parsed.kind === "icao") {
+    const stripped = parsed.airline + parsed.ident
+    return stripped === raw ? [raw] : [raw, stripped]
+  }
+
+  // A flight number (MH370): airline code -> callsign prefix (MAS370).
   const known = IATA_TO_ICAO[parsed.airline]
   if (known) return [known + parsed.ident]
 
   try {
     const db = await loadAirlineDb()
-    return (db.get(parsed.airline) || []).slice(0, 3).map((icao) => icao + parsed.ident)
+    const found = (db.get(parsed.airline) || []).slice(0, 3).map((icao) => icao + parsed.ident)
+    if (found.length) return found
   } catch (err) {
     console.error("Airline lookup failed:", err.message)
-    return []
   }
+  return [raw] // unknown airline code: it may itself be a callsign
 }
 
 // ============================================================

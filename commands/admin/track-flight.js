@@ -34,7 +34,7 @@ module.exports = {
     const parsed = flights.parseFlightInput(interaction.options.getString("flight_number", true))
     if (!parsed) {
       return interaction.reply({
-        embeds: [embed("这看起来不像航班号", "请试试类似 `MH370`、`SQ318` 或 `AK6123` 的格式。")],
+        embeds: [embed("这看起来不像航班号", "请输入航班号或呼号，例如 `MH370`、`SQ318`、`AK6123`，或军用呼号如 `TEGUH02`。")],
         ephemeral: true,
       })
     }
