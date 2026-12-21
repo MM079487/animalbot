@@ -9,7 +9,7 @@
 // Aircraft are looked up by ICAO *callsign* (e.g. MAS370), which is what the transponder
 // broadcasts. People type IATA flight numbers (MH370), so we convert MH -> MAS first.
 
-const { EmbedBuilder } = require("discord.js")
+const { EmbedBuilder, AttachmentBuilder } = require("discord.js")
 // node-fetch (already a dependency of this bot) instead of the global fetch: package.json pins node 16
 // as a devDependency, and Node 16 has no global fetch.
 const fetch = require("node-fetch")
@@ -383,6 +383,84 @@ async function fetchRoute(callsign, lat, lon) {
   return value
 }
 
+const photoCache = new Map() // hex or registration -> { value, expires }
+
+/**
+ * Best-effort photo of the aircraft from Planespotters.net (free, no key). Returns
+ * { url, link, photographer } or null. Looked up by the transponder code (hex) first, then registration.
+ * Planespotters asks that the photographer is credited, buildFlightEmbed does that in the footer.
+ */
+async function fetchPhoto(hex, reg) {
+  const tries = []
+  if (hex && /^[0-9a-f]{6}$/i.test(String(hex))) tries.push(["hex", String(hex).toLowerCase()])
+  if (reg && /^[A-Z0-9-]{2,10}$/i.test(String(reg))) tries.push(["reg", String(reg).toUpperCase()])
+
+  for (const [kind, id] of tries) {
+    const key = `${kind}:${id}`
+    const cached = photoCache.get(key)
+    if (cached && cached.expires > Date.now()) {
+      if (cached.value) return cached.value
+      continue
+    }
+    let value = null
+    let ttl = 6 * 3600 * 1000
+    try {
+      const json = await getJson(`https://api.planespotters.net/pub/photos/${kind}/${encodeURIComponent(id)}`, "planespotters", 1100)
+      const photo = Array.isArray(json?.photos) ? json.photos[0] : null
+      const src = photo?.thumbnail_large?.src || photo?.thumbnail?.src
+      if (src && /^https:\/\//.test(src)) {
+        value = { url: src, link: photo.link || null, photographer: photo.photographer || null }
+      }
+    } catch (err) {
+      ttl = 10 * 60 * 1000 // don't hammer a failing endpoint; the embed just goes without a photo
+    }
+    photoCache.set(key, { value, expires: Date.now() + ttl })
+    if (value) return value
+  }
+  return null
+}
+
+// Google Static Maps image of the aircraft's position, same service and key (GOOGLE_MAPS_API) as the earthquake report.
+// Downloaded here (not handed to Discord as a URL) so a Google error can never break the whole message,
+// and the API key never appears in a link.
+async function fetchMapImage(lat, lon) {
+  const key = process.env.GOOGLE_MAPS_API
+  if (!key || !Number.isFinite(lat) || !Number.isFinite(lon)) return null
+  const pos = `${lat.toFixed(4)},${lon.toFixed(4)}`
+  const url =
+    "https://maps.googleapis.com/maps/api/staticmap" +
+    `?center=${pos}&zoom=7&size=600x400&maptype=hybrid&markers=color:red%7C${pos}&key=${encodeURIComponent(key)}`
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 10000)
+  try {
+    const res = await fetch(url, { signal: controller.signal })
+    const type = String(res.headers.get("content-type") || "")
+    if (!res.ok || !type.startsWith("image/")) throw new Error(`HTTP ${res.status}`)
+    return await res.buffer()
+  } catch (err) {
+    console.error("[flight] map image failed:", err.name === "AbortError" ? "timed out" : err.message)
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * Call right before sending an embed made by buildFlightEmbed. Returns the `files` to send with it
+ * ([] when there is no position, no API key, or Google failed). When a map is attached it becomes the
+ * embed's main image and the plane photo moves to the thumbnail corner.
+ */
+async function mapFiles(embed) {
+  const pos = embed && embed.mapPos
+  if (!pos) return []
+  const buffer = await fetchMapImage(pos.lat, pos.lon)
+  if (!buffer) return []
+  if (embed.photoUrl) embed.setThumbnail(embed.photoUrl)
+  embed.setImage("attachment://flight-map.png")
+  return [new AttachmentBuilder(buffer, { name: "flight-map.png" })]
+}
+
 // ============================================================
 // Embed
 // ============================================================
@@ -417,7 +495,7 @@ function fmtAge(sec) {
  * opts: { title, description, color }
  */
 function buildFlightEmbed(info, opts = {}) {
-  const { aircraft: a, phase, callsign, display, region, route, source } = info
+  const { aircraft: a, phase, callsign, display, region, route, source, photo } = info
   const meta = PHASES[phase] || PHASES.unknown
   const name = display && display !== callsign ? `${display} (${callsign})` : callsign
 
@@ -467,7 +545,14 @@ function buildFlightEmbed(info, opts = {}) {
   }
 
   if (lines.length) embed.setDescription(lines.join("\n"))
-  if (source) embed.setFooter({ text: `数据来源：${source}` })
+  if (photo?.url) embed.setImage(photo.url)
+  if (photo?.url) embed.photoUrl = photo.url
+  if (a && num(a.lat) !== null && num(a.lon) !== null) embed.mapPos = { lat: num(a.lat), lon: num(a.lon) }
+  const footer = []
+  if (source) footer.push(`数据来源：${source}`)
+  if (photo?.url) footer.push(`照片：${photo.photographer ? photo.photographer + " / " : ""}Planespotters.net`)
+  if (footer.length) embed.setFooter({ text: footer.join(" • ") })
+  if (photo?.link && /^https:\/\//.test(photo.link)) embed.setURL(photo.link)
   return embed
 }
 
@@ -480,6 +565,8 @@ module.exports = {
   altitudeFt,
   reverseCountry,
   fetchRoute,
+  fetchPhoto,
+  mapFiles,
   distanceKm,
   buildFlightEmbed,
   PHASES,

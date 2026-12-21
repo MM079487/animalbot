@@ -76,18 +76,20 @@ module.exports = {
         } catch (err) { /* the country is a nice-to-have */ }
       }
       const route = ac.lat != null && ac.lon != null ? await flights.fetchRoute(callsign, Number(ac.lat), Number(ac.lon)) : null
+      const photo = await flights.fetchPhoto(ac.hex, ac.r).catch(() => null)
 
-      return interaction.editReply({
-        embeds: [flights.buildFlightEmbed({
-          aircraft: ac,
-          phase,
-          callsign,
-          display: parsed.display,
-          region,
-          route,
-          source: found.source,
-        })],
+      const embed = flights.buildFlightEmbed({
+        aircraft: ac,
+        phase,
+        callsign,
+        display: parsed.display,
+        region,
+        route,
+        photo,
+        source: found.source,
       })
+      const files = await flights.mapFiles(embed)
+      return interaction.editReply({ embeds: [embed], files })
     } catch (err) {
       if (err.sourceFailure) {
         console.error("/check-flight:", err.message)

@@ -52,7 +52,8 @@ async function post(t, embed) {
   try {
     const channel = await t.client.channels.fetch(t.channelId)
     if (!channel || !channel.isTextBased() || typeof channel.send !== "function") throw new Error("channel not available")
-    await channel.send({ embeds: [embed] })
+    const files = await api.mapFiles(embed) // adds the Google map image when the embed has a position
+    await channel.send({ embeds: [embed], files })
     t.sendFailures = 0
   } catch (err) {
     console.error(`flight tracker ${t.key}: couldn't post:`, err.message)
@@ -71,6 +72,7 @@ function snapshot(t, aircraft, phase) {
     display: t.display,
     region: t.regionKnown ? t.region : null,
     route: t.route,
+    photo: t.photo || null,
     source: t.source,
   }
 }
@@ -127,6 +129,13 @@ async function refreshRegion(t, ac) {
   return null
 }
 
+// Photo of the aircraft, looked up once (a couple of retries if the lookup failed).
+async function refreshPhoto(t, ac) {
+  if (t.photo || (t.photoTries || 0) >= 3) return
+  t.photoTries = (t.photoTries || 0) + 1
+  t.photo = await api.fetchPhoto(ac.hex, ac.r).catch(() => null)
+}
+
 async function refreshRoute(t, ac) {
   if (t.route || ac.lat == null || ac.lon == null) return
   t.route = await api.fetchRoute(t.callsign, Number(ac.lat), Number(ac.lon))
@@ -148,6 +157,7 @@ async function applyInitial(t, found) {
   }
   await refreshRegion(t, ac)
   await refreshRoute(t, ac)
+  await refreshPhoto(t, ac)
 }
 
 function landedEmbed(t, ac, note) {
@@ -181,6 +191,7 @@ async function handleSighting(t, found) {
 
   const regionChange = await refreshRegion(t, ac)
   await refreshRoute(t, ac)
+  await refreshPhoto(t, ac)
 
   // Confirm a phase change over CONFIRM_POLLS polls so one noisy reading doesn't trigger an announcement.
   const raw = api.classify(ac, t.phase)

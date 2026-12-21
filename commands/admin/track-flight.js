@@ -95,7 +95,8 @@ module.exports = {
         })
       }
 
-      return interaction.editReply({ embeds: [result.embed] })
+      const files = await flights.mapFiles(result.embed)
+      return interaction.editReply({ embeds: [result.embed], files })
     } catch (err) {
       if (err.sourceFailure) {
         console.error("/track-flight:", err.message)
