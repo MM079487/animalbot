@@ -352,6 +352,12 @@ async function reverseCountry(lat, lon) {
 
 const routeCache = new Map() // callsign -> { value, expires }
 
+const airportPoint = (ap) => {
+  const lat = Number(ap?.latitude ?? ap?.lat)
+  const lon = Number(ap?.longitude ?? ap?.lon ?? ap?.lng)
+  return Number.isFinite(lat) && Number.isFinite(lon) && (lat !== 0 || lon !== 0) ? { lat, lon } : null
+}
+
 const airportLabel = (ap) => {
   if (!ap) return null
   const code = ap.iata || ap.icao
@@ -374,7 +380,13 @@ const ROUTE_PROVIDERS = [
       }
       const origin = airportLabel(json?.origin)
       const destination = airportLabel(json?.destination)
-      return origin && destination ? { origin, destination } : null
+      if (!origin || !destination) return null
+      return {
+        origin,
+        destination,
+        originPos: airportPoint(json.origin),
+        destPos: airportPoint(json.destination),
+      }
     },
   },
   {
@@ -390,7 +402,12 @@ const ROUTE_PROVIDERS = [
       if (codes.length < 2 || item.plausible === false || item.plausible === 0) return null
       const airports = Array.isArray(item._airports) && item._airports.length === codes.length ? item._airports : null
       const label = (i) => [codes[i], airports?.[i]?.location || airports?.[i]?.name].filter(Boolean).join(" ")
-      return { origin: label(0), destination: label(codes.length - 1) }
+      return {
+        origin: label(0),
+        destination: label(codes.length - 1),
+        originPos: airportPoint(airports?.[0]),
+        destPos: airportPoint(airports?.[codes.length - 1]),
+      }
     },
   },
 ]
@@ -504,16 +521,86 @@ async function fetchPhoto(hexRaw, regRaw) {
   return null
 }
 
-// Google Static Maps image of the aircraft's position, same service and key (GOOGLE_MAPS_API) as the earthquake report.
+// Google Static Maps image of the aircraft (same service and key, GOOGLE_MAPS_API, as the earthquake report).
+const toRad = (d) => (d * Math.PI) / 180
+const toDeg = (r) => (r * 180) / Math.PI
+
+/** Point `km` away from (lat, lon) along a compass bearing (great-circle). */
+function destinationPoint(lat, lon, bearingDeg, km) {
+  const d = km / 6371
+  const b = toRad(bearingDeg)
+  const p1 = toRad(lat)
+  const l1 = toRad(lon)
+  const p2 = Math.asin(Math.sin(p1) * Math.cos(d) + Math.cos(p1) * Math.sin(d) * Math.cos(b))
+  const l2 = l1 + Math.atan2(Math.sin(b) * Math.sin(d) * Math.cos(p1), Math.cos(d) - Math.sin(p1) * Math.sin(p2))
+  return { lat: toDeg(p2), lon: ((toDeg(l2) + 540) % 360) - 180 }
+}
+
+const validPoint = (p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lon)
+
+/**
+ * Google Static Maps URL for a flight: the plane, an arrow along its heading, the route origin -> destination
+ * (flown part in white, remaining part in yellow) and A/B markers. Returns { url, legend }.
+ * pos = { lat, lon, heading?, route?: { originPos, destPos }, trail?: [{lat, lon}] }
+ *
+ * The route comes from a callsign database and can be wrong (reused callsigns, diversions), so it is only
+ * drawn when the plane is plausibly on it. The heading arrow and the plane marker are always drawn.
+ */
+function buildMapUrl(pos, key) {
+  const P = "%7C" // "|" in a URL
+  const f = (p) => `${p.lat.toFixed(4)},${p.lon.toFixed(4)}`
+  const plane = { lat: pos.lat, lon: pos.lon }
+  const legend = []
+  const query = ["size=600x400", "maptype=hybrid"]
+
+  let route = null
+  if (pos.route && validPoint(pos.route.originPos) && validPoint(pos.route.destPos)) {
+    const o = pos.route.originPos
+    const d = pos.route.destPos
+    const total = distanceKm(o, d)
+    const via = distanceKm(o, plane) + distanceKm(plane, d)
+    if (total > 30 && via <= total * 1.35 + 100) route = { o, d, total }
+  }
+
+  const trail = Array.isArray(pos.trail) ? pos.trail.filter(validPoint) : []
+  if (route) {
+    if (trail.length >= 2) {
+      query.push(`path=color:0xffffffdd${P}weight:4${P}${[...trail, plane].map(f).join(P)}`)
+    } else {
+      query.push(`path=color:0xffffffdd${P}weight:4${P}geodesic:true${P}${f(route.o)}${P}${f(plane)}`)
+    }
+    query.push(`path=color:0xffd400cc${P}weight:3${P}geodesic:true${P}${f(plane)}${P}${f(route.d)}`)
+    query.push(`markers=color:green${P}label:A${P}${f(route.o)}`)
+    query.push(`markers=color:blue${P}label:B${P}${f(route.d)}`)
+    legend.push("🟢A 出发地", "🔵B 目的地", "白线：已飞行", "黄线：剩余航线")
+  } else if (trail.length >= 2) {
+    query.push(`path=color:0xffffffdd${P}weight:4${P}${[...trail, plane].map(f).join(P)}`)
+    legend.push("白线：已飞行路线")
+  }
+
+  if (Number.isFinite(pos.heading)) {
+    const len = route ? Math.min(250, Math.max(60, route.total * 0.08)) : 120
+    const tip = destinationPoint(plane.lat, plane.lon, pos.heading, len)
+    const left = destinationPoint(tip.lat, tip.lon, pos.heading + 180 - 25, len * 0.3)
+    const right = destinationPoint(tip.lat, tip.lon, pos.heading + 180 + 25, len * 0.3)
+    query.push(`path=color:0xff3b30ff${P}weight:4${P}${f(plane)}${P}${f(tip)}`)
+    query.push(`path=color:0xff3b30ff${P}weight:4${P}${f(left)}${P}${f(tip)}${P}${f(right)}`)
+    legend.push("红色箭头：当前航向")
+  }
+
+  query.push(`markers=color:red${P}size:mid${P}${f(plane)}`) // last, so it sits on top
+  if (!route) query.push(`center=${f(plane)}`, "zoom=7") // with a route Google fits the whole route in view
+  query.push(`key=${encodeURIComponent(key)}`)
+
+  return { url: "https://maps.googleapis.com/maps/api/staticmap?" + query.join("&"), legend }
+}
+
 // Downloaded here (not handed to Discord as a URL) so a Google error can never break the whole message,
-// and the API key never appears in a link.
-async function fetchMapImage(lat, lon) {
+// and the API key never appears in a link. Resolves { buffer, legend } or null.
+async function fetchMapImage(pos) {
   const key = process.env.GOOGLE_MAPS_API
-  if (!key || !Number.isFinite(lat) || !Number.isFinite(lon)) return null
-  const pos = `${lat.toFixed(4)},${lon.toFixed(4)}`
-  const url =
-    "https://maps.googleapis.com/maps/api/staticmap" +
-    `?center=${pos}&zoom=7&size=600x400&maptype=hybrid&markers=color:red%7C${pos}&key=${encodeURIComponent(key)}`
+  if (!key || !validPoint(pos)) return null
+  const { url, legend } = buildMapUrl(pos, key)
 
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 10000)
@@ -521,7 +608,7 @@ async function fetchMapImage(lat, lon) {
     const res = await fetch(url, { signal: controller.signal })
     const type = String(res.headers.get("content-type") || "")
     if (!res.ok || !type.startsWith("image/")) throw new Error(`HTTP ${res.status}`)
-    return await res.buffer()
+    return { buffer: await res.buffer(), legend }
   } catch (err) {
     console.error("[flight] map image failed:", err.name === "AbortError" ? "timed out" : err.message)
     return null
@@ -533,16 +620,20 @@ async function fetchMapImage(lat, lon) {
 /**
  * Call right before sending an embed made by buildFlightEmbed. Returns the `files` to send with it
  * ([] when there is no position, no API key, or Google failed). When a map is attached it becomes the
- * embed's main image and the plane photo moves to the thumbnail corner.
+ * embed's main image, the plane photo moves to the thumbnail corner, and a one-line legend is added.
  */
 async function mapFiles(embed) {
   const pos = embed && embed.mapPos
   if (!pos) return []
-  const buffer = await fetchMapImage(pos.lat, pos.lon)
-  if (!buffer) return []
+  const map = await fetchMapImage(pos)
+  if (!map) return []
   if (embed.photoUrl) embed.setThumbnail(embed.photoUrl)
   embed.setImage("attachment://flight-map.png")
-  return [new AttachmentBuilder(buffer, { name: "flight-map.png" })]
+  if (map.legend.length) {
+    const existing = embed.data.description ? embed.data.description + "\n\n" : ""
+    embed.setDescription(existing + "🗺️ " + map.legend.join(" · "))
+  }
+  return [new AttachmentBuilder(map.buffer, { name: "flight-map.png" })]
 }
 
 // ============================================================
@@ -636,7 +727,17 @@ function buildFlightEmbed(info, opts = {}) {
   if (lines.length) embed.setDescription(lines.join("\n"))
   if (photo?.url) embed.setImage(photo.url)
   if (photo?.url) embed.photoUrl = photo.url
-  if (a && num(a.lat) !== null && num(a.lon) !== null) embed.mapPos = { lat: num(a.lat), lon: num(a.lon) }
+  if (a && num(a.lat) !== null && num(a.lon) !== null) {
+    // No heading arrow for a parked or taxiing plane: its heading says little.
+    const moving = a.alt_baro !== "ground" || (num(a.gs) ?? 0) >= RUNWAY_SPEED_KT
+    embed.mapPos = {
+      lat: num(a.lat),
+      lon: num(a.lon),
+      heading: moving ? num(a.track) : null,
+      route: route && typeof route === "object" ? route : null,
+      trail: info.trail || null,
+    }
+  }
   const footer = []
   if (source) footer.push(`数据来源：${source}`)
   if (photo?.url) footer.push(`照片：${photo.photographer ? photo.photographer + " / " : ""}${photo.credit || "Planespotters.net"}`)
@@ -656,6 +757,8 @@ module.exports = {
   fetchRoute,
   fetchPhoto,
   mapFiles,
+  buildMapUrl,
+  destinationPoint,
   distanceKm,
   buildFlightEmbed,
   PHASES,

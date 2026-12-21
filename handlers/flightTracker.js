@@ -72,6 +72,7 @@ function snapshot(t, aircraft, phase) {
     display: t.display,
     region: t.regionKnown ? t.region : null,
     route: t.route,
+    trail: t.trail,
     photo: t.photo || null,
     source: t.source,
   }
@@ -129,6 +130,18 @@ async function refreshRegion(t, ac) {
   return null
 }
 
+// Remembers where the plane has been (a point every 15+ km) so the map can draw the path it really flew.
+function pushTrail(t, ac) {
+  const lat = Number(ac.lat)
+  const lon = Number(ac.lon)
+  if (ac.lat == null || ac.lon == null || !Number.isFinite(lat) || !Number.isFinite(lon)) return
+  t.trail = t.trail || []
+  const last = t.trail[t.trail.length - 1]
+  if (last && api.distanceKm(last, { lat, lon }) < 15) return
+  t.trail.push({ lat, lon })
+  if (t.trail.length > 120) t.trail = t.trail.filter((_, i, arr) => i % 2 === 0 || i === arr.length - 1)
+}
+
 // Photo of the aircraft, looked up once (a couple of retries if the lookup failed).
 async function refreshPhoto(t, ac) {
   if (t.photo || (t.photoTries || 0) >= 3) return
@@ -158,6 +171,7 @@ async function applyInitial(t, found) {
   await refreshRegion(t, ac)
   await refreshRoute(t, ac)
   await refreshPhoto(t, ac)
+  pushTrail(t, ac)
 }
 
 function landedEmbed(t, ac, note) {
@@ -192,6 +206,7 @@ async function handleSighting(t, found) {
   const regionChange = await refreshRegion(t, ac)
   await refreshRoute(t, ac)
   await refreshPhoto(t, ac)
+  pushTrail(t, ac)
 
   // Confirm a phase change over CONFIRM_POLLS polls so one noisy reading doesn't trigger an announcement.
   const raw = api.classify(ac, t.phase)
@@ -331,7 +346,7 @@ async function startTracking(client, { guildId, channelId, userId, parsed, calls
     hasFlown: false, airborneSince: null,
     lastAircraft: null, lastSeenAt: 0, lostNotified: false,
     region: null, regionKnown: false, geoPoint: null, route: null, source: null,
-    sendFailures: 0, stopped: false, timer: null,
+    trail: [], sendFailures: 0, stopped: false, timer: null,
   }
   trackers.set(key, t) // reserve the slot before awaiting so a double-click can't start two
 
