@@ -87,7 +87,7 @@ module.exports = {
       if (err.sourceFailure) {
         console.error("/check-flight:", err.message)
         return interaction.editReply({
-          embeds: [errorEmbed("目前无法获取航班数据", "免费的航班数据服务没有响应，请一分钟后再试。")],
+          embeds: [errorEmbed("目前无法获取航班数据", "免费的航班数据服务没有响应，请稍后再试。" + (err.detail ? `\n\n错误详情：\n\`\`\`${err.detail}\`\`\`` : ""))],
         })
       }
       throw err // the interaction handler logs it and replies with a generic error

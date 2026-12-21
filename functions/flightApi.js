@@ -10,12 +10,30 @@
 // broadcasts. People type IATA flight numbers (MH370), so we convert MH -> MAS first.
 
 const { EmbedBuilder } = require("discord.js")
+// node-fetch (already a dependency of this bot) instead of the global fetch: package.json pins node 16
+// as a devDependency, and Node 16 has no global fetch.
+const fetch = require("node-fetch")
+
+// fetch() that gives up after `ms` milliseconds (works on Node 16 too).
+async function fetchWithTimeout(url, init = {}, ms = 10000) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), ms)
+  try {
+    return await fetch(url, { ...init, signal: controller.signal })
+  } catch (err) {
+    if (err.name === "AbortError") throw new Error(`timed out after ${ms / 1000}s`)
+    throw err
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 const USER_AGENT = "animalbot-discord-bot/1.0 (flight status command)"
 
+// airplanes.live is not listed: it stopped serving non-feeders (403 "API key invalid").
 const SOURCES = [
-  { name: "airplanes.live", base: "https://api.airplanes.live/v2", gapMs: 1100 },
   { name: "adsb.lol", base: "https://api.adsb.lol/v2", gapMs: 1100 },
+  { name: "adsb.fi", base: "https://opendata.adsb.fi/api/v2", gapMs: 1100 },
 ]
 
 const OPENFLIGHTS_AIRLINES_URL =
@@ -76,10 +94,9 @@ function throttled(key, gapMs, task) {
 
 function getJson(url, queueKey, gapMs, init = {}) {
   return throttled(queueKey, gapMs, async () => {
-    const res = await fetch(url, {
+    const res = await fetchWithTimeout(url, {
       ...init,
       headers: { "User-Agent": USER_AGENT, Accept: "application/json", ...(init.headers || {}) },
-      signal: AbortSignal.timeout(10000),
     })
     if (!res.ok) {
       const err = new Error(`HTTP ${res.status}`)
@@ -129,10 +146,7 @@ let airlineDbPromise = null
 function loadAirlineDb() {
   if (!airlineDbPromise) {
     airlineDbPromise = (async () => {
-      const res = await fetch(OPENFLIGHTS_AIRLINES_URL, {
-        headers: { "User-Agent": USER_AGENT },
-        signal: AbortSignal.timeout(15000),
-      })
+      const res = await fetchWithTimeout(OPENFLIGHTS_AIRLINES_URL, { headers: { "User-Agent": USER_AGENT } }, 15000)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const map = new Map()
       for (const line of (await res.text()).split("\n")) {
@@ -191,7 +205,7 @@ function pickBest(list) {
  * The fallback source has a small daily quota, so it is only asked about empty results on request.
  */
 async function fetchAircraft(callsign, { fallbackOnEmpty = false } = {}) {
-  let lastErr = null
+  const failures = []
   let reached = 0
   for (const src of SOURCES) {
     try {
@@ -202,12 +216,14 @@ async function fetchAircraft(callsign, { fallbackOnEmpty = false } = {}) {
       if (aircraft) return { source: src.name, aircraft }
       if (!fallbackOnEmpty) return { source: src.name, aircraft: null }
     } catch (err) {
-      lastErr = err
+      console.error(`[flight] ${src.name} failed for ${callsign}: ${err.message}`)
+      failures.push(`${src.name}: ${String(err.message).slice(0, 120)}`)
     }
   }
   if (!reached) {
-    const err = new Error(`flight data unavailable (${lastErr?.message})`)
+    const err = new Error(`flight data unavailable (${failures.join("; ")})`)
     err.sourceFailure = true
+    err.detail = failures.join("\n") // shown in the embed so the real cause is visible
     throw err
   }
   return { source: SOURCES[0].name, aircraft: null }

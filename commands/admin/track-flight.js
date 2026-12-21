@@ -95,7 +95,7 @@ module.exports = {
       if (err.sourceFailure) {
         console.error("/track-flight:", err.message)
         return interaction.editReply({
-          embeds: [embed("目前无法获取航班数据", "免费的航班数据服务没有响应，因此没有开始跟踪。请一分钟后再试。")],
+          embeds: [embed("目前无法获取航班数据", "免费的航班数据服务没有响应，因此没有开始跟踪。请稍后再试。" + (err.detail ? `\n\n错误详情：\n\`\`\`${err.detail}\`\`\`` : ""))],
         })
       }
       throw err
