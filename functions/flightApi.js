@@ -352,32 +352,69 @@ async function reverseCountry(lat, lon) {
 
 const routeCache = new Map() // callsign -> { value, expires }
 
-/** Best-effort origin -> destination guess, e.g. "KUL Kuala Lumpur → SIN Singapore". Null when unknown. */
+const airportLabel = (ap) => {
+  if (!ap) return null
+  const code = ap.iata || ap.icao
+  const name = ap.name || ap.location || ap.country_code
+  return [code, name].filter(Boolean).join(" ") || null
+}
+
+// Route providers resolve { origin, destination } (text labels) or null when the callsign isn't in their database.
+const ROUTE_PROVIDERS = [
+  {
+    // hexdb.io: free for hobby use, no key. Looks the callsign up in a route database.
+    name: "hexdb.io",
+    run: async (callsign) => {
+      let json
+      try {
+        json = await getJson(`https://hexdb.io/api/v2/routes/${encodeURIComponent(callsign)}`, "hexdb", 1100)
+      } catch (err) {
+        if (err.status === 404) return null // route_not_found
+        throw err
+      }
+      const origin = airportLabel(json?.origin)
+      const destination = airportLabel(json?.destination)
+      return origin && destination ? { origin, destination } : null
+    },
+  },
+  {
+    name: "adsb.lol",
+    run: async (callsign, lat, lon) => {
+      const json = await getJson("https://api.adsb.lol/api/0/routeset", "adsb.lol-route", 1100, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ planes: [{ callsign, lat, lng: lon }] }),
+      })
+      const item = Array.isArray(json) ? json[0] : json
+      const codes = String(item?._airport_codes_iata || "").split("-").filter((c) => /^[A-Z]{3}$/.test(c))
+      if (codes.length < 2 || item.plausible === false || item.plausible === 0) return null
+      const airports = Array.isArray(item._airports) && item._airports.length === codes.length ? item._airports : null
+      const label = (i) => [codes[i], airports?.[i]?.location || airports?.[i]?.name].filter(Boolean).join(" ")
+      return { origin: label(0), destination: label(codes.length - 1) }
+    },
+  },
+]
+
+/**
+ * Origin and destination for a callsign: { origin, destination } or null. ADS-B itself doesn't carry the route,
+ * so this comes from route databases, matched by callsign. It can be wrong when an airline reuses a callsign
+ * for different legs, or after a diversion.
+ */
 async function fetchRoute(callsign, lat, lon) {
   const cached = routeCache.get(callsign)
   if (cached && cached.expires > Date.now()) return cached.value
 
   let value = null
   let ttl = 30 * 60 * 1000
-  try {
-    const json = await getJson("https://api.adsb.lol/api/0/routeset", "adsb.lol-route", 1100, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ planes: [{ callsign, lat, lng: lon }] }),
-    })
-    const item = Array.isArray(json) ? json[0] : json
-    const codes = String(item?._airport_codes_iata || "").split("-").filter((c) => /^[A-Z]{3}$/.test(c))
-    if (codes.length >= 2 && item.plausible !== false && item.plausible !== 0) {
-      const airports = Array.isArray(item._airports) && item._airports.length === codes.length ? item._airports : null
-      value = codes
-        .map((code, i) => {
-          const where = airports?.[i]?.location || airports?.[i]?.name
-          return where ? `${code} ${where}` : code
-        })
-        .join(" → ")
+  for (const provider of ROUTE_PROVIDERS) {
+    try {
+      value = await provider.run(callsign, lat, lon)
+      console.log(`[flight] route ${provider.name} ${callsign}: ${value ? `${value.origin} -> ${value.destination}` : "not found"}`)
+      if (value) break
+    } catch (err) {
+      ttl = 5 * 60 * 1000 // don't hammer a failing endpoint
+      console.error(`[flight] route ${provider.name} ${callsign} failed: ${err.message}`)
     }
-  } catch (err) {
-    ttl = 5 * 60 * 1000 // don't hammer a failing endpoint
   }
   routeCache.set(callsign, { value, expires: Date.now() + ttl })
   return value
@@ -586,7 +623,12 @@ function buildFlightEmbed(info, opts = {}) {
 
     const aircraftBits = [a.t, a.r].filter(Boolean)
     if (aircraftBits.length) fields.push({ name: "飞机", value: aircraftBits.join(" • "), inline: true })
-    if (route) fields.push({ name: "航线（估算）", value: route, inline: false })
+    if (route && typeof route === "object") {
+      fields.push({ name: "出发地", value: route.origin, inline: true })
+      fields.push({ name: "目的地", value: route.destination, inline: true })
+    } else if (route) {
+      fields.push({ name: "航线（估算）", value: route, inline: false })
+    }
 
     embed.addFields(fields)
   }
