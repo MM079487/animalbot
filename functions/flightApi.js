@@ -383,39 +383,86 @@ async function fetchRoute(callsign, lat, lon) {
   return value
 }
 
-const photoCache = new Map() // hex or registration -> { value, expires }
+const photoCache = new Map() // lookup key -> { value, expires }
+
+const isHttps = (u) => typeof u === "string" && /^https:\/\//.test(u)
+
+// Each provider resolves { url, link, photographer } or null (no photo). Network/HTTP problems throw.
+const PHOTO_PROVIDERS = [
+  {
+    name: "planespotters/hex",
+    wants: (hex) => !!hex,
+    run: async (hex) => {
+      const json = await getJson(`https://api.planespotters.net/pub/photos/hex/${hex}`, "planespotters", 1100)
+      const p = Array.isArray(json?.photos) ? json.photos[0] : null
+      const url = p?.thumbnail_large?.src || p?.thumbnail?.src
+      return isHttps(url) ? { url, link: p.link, photographer: p.photographer } : null
+    },
+  },
+  {
+    // hexdb.io: free for hobby use, no key. Falls back to Planespotters/airport-data photos on its side.
+    name: "hexdb.io",
+    wants: (hex) => !!hex,
+    run: async (hex) => {
+      const json = await getJson(`https://hexdb.io/api/v2/aircraft/${hex}`, "hexdb", 1100)
+      const img = json?.images || json?.aircraft?.images || (Array.isArray(json) ? json[0]?.images : null)
+      const url = img?.full || img?.thumbnail
+      return isHttps(url) ? { url, link: img.link, photographer: img.photographer } : null
+    },
+  },
+  {
+    name: "planespotters/reg",
+    wants: (hex, reg) => !!reg,
+    run: async (hex, reg) => {
+      const json = await getJson(`https://api.planespotters.net/pub/photos/reg/${encodeURIComponent(reg)}`, "planespotters", 1100)
+      const p = Array.isArray(json?.photos) ? json.photos[0] : null
+      const url = p?.thumbnail_large?.src || p?.thumbnail?.src
+      return isHttps(url) ? { url, link: p.link, photographer: p.photographer } : null
+    },
+  },
+]
 
 /**
- * Best-effort photo of the aircraft from Planespotters.net (free, no key). Returns
- * { url, link, photographer } or null. Looked up by the transponder code (hex) first, then registration.
- * Planespotters asks that the photographer is credited, buildFlightEmbed does that in the footer.
+ * Best-effort photo of the aircraft. Returns { url, link, photographer } or null.
+ * Tries Planespotters (by transponder hex), then hexdb.io, then Planespotters by registration.
+ * Every outcome is logged as "[flight] photo ..." so a missing photo can be diagnosed from the host's console.
  */
-async function fetchPhoto(hex, reg) {
-  const tries = []
-  if (hex && /^[0-9a-f]{6}$/i.test(String(hex))) tries.push(["hex", String(hex).toLowerCase()])
-  if (reg && /^[A-Z0-9-]{2,10}$/i.test(String(reg))) tries.push(["reg", String(reg).toUpperCase()])
+async function fetchPhoto(hexRaw, regRaw) {
+  const hex = /^[0-9a-f]{6}$/i.test(String(hexRaw || "")) ? String(hexRaw).toLowerCase() : null
+  const reg = /^[A-Z0-9-]{2,10}$/i.test(String(regRaw || "")) ? String(regRaw).toUpperCase() : null
+  if (!hex && !reg) {
+    console.log(`[flight] photo: aircraft has no usable hex/registration (hex=${hexRaw}, reg=${regRaw})`)
+    return null
+  }
 
-  for (const [kind, id] of tries) {
-    const key = `${kind}:${id}`
+  for (const provider of PHOTO_PROVIDERS) {
+    if (!provider.wants(hex, reg)) continue
+    const id = provider.name.endsWith("/reg") ? reg : hex
+    const key = `${provider.name}:${id}`
     const cached = photoCache.get(key)
     if (cached && cached.expires > Date.now()) {
       if (cached.value) return cached.value
       continue
     }
+
     let value = null
     let ttl = 6 * 3600 * 1000
     try {
-      const json = await getJson(`https://api.planespotters.net/pub/photos/${kind}/${encodeURIComponent(id)}`, "planespotters", 1100)
-      const photo = Array.isArray(json?.photos) ? json.photos[0] : null
-      const src = photo?.thumbnail_large?.src || photo?.thumbnail?.src
-      if (src && /^https:\/\//.test(src)) {
-        value = { url: src, link: photo.link || null, photographer: photo.photographer || null }
-      }
+      value = await provider.run(hex, reg)
+      console.log(`[flight] photo ${provider.name} ${id}: ${value ? "found" : "no photo"}`)
     } catch (err) {
-      ttl = 10 * 60 * 1000 // don't hammer a failing endpoint; the embed just goes without a photo
+      ttl = 10 * 60 * 1000 // don't hammer a failing endpoint
+      console.error(`[flight] photo ${provider.name} ${id} failed: ${err.message}`)
     }
     photoCache.set(key, { value, expires: Date.now() + ttl })
-    if (value) return value
+    if (value) {
+      return {
+        url: value.url,
+        link: isHttps(value.link) ? value.link : null,
+        photographer: value.photographer || null,
+        credit: provider.name.startsWith("planespotters") ? "Planespotters.net" : "hexdb.io",
+      }
+    }
   }
   return null
 }
@@ -550,7 +597,7 @@ function buildFlightEmbed(info, opts = {}) {
   if (a && num(a.lat) !== null && num(a.lon) !== null) embed.mapPos = { lat: num(a.lat), lon: num(a.lon) }
   const footer = []
   if (source) footer.push(`数据来源：${source}`)
-  if (photo?.url) footer.push(`照片：${photo.photographer ? photo.photographer + " / " : ""}Planespotters.net`)
+  if (photo?.url) footer.push(`照片：${photo.photographer ? photo.photographer + " / " : ""}${photo.credit || "Planespotters.net"}`)
   if (footer.length) embed.setFooter({ text: footer.join(" • ") })
   if (photo?.link && /^https:\/\//.test(photo.link)) embed.setURL(photo.link)
   return embed
