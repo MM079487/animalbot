@@ -27,6 +27,11 @@ module.exports = {
 
     await interaction.deferReply()
 
+    // Always answer within 45s, even if a request hangs, so Discord never sits on "thinking..." forever.
+    const watchdog = setTimeout(() => {
+      interaction.editReply({ embeds: [errorEmbed("查询超时", "航班数据服务响应太慢，请稍后再试。")] }).catch(() => {})
+    }, 45000)
+
     try {
       const callsigns = await flights.resolveCallsigns(parsed)
       if (!callsigns.length) {
@@ -90,7 +95,10 @@ module.exports = {
           embeds: [errorEmbed("目前无法获取航班数据", "免费的航班数据服务没有响应，请稍后再试。" + (err.detail ? `\n\n错误详情：\n\`\`\`${err.detail}\`\`\`` : ""))],
         })
       }
-      throw err // the interaction handler logs it and replies with a generic error
+      console.error("/check-flight unexpected error:", err)
+      return interaction.editReply({ embeds: [errorEmbed("出错了", "查询航班时发生意外错误，请稍后再试。")] }).catch(() => {})
+    } finally {
+      clearTimeout(watchdog)
     }
   },
 }

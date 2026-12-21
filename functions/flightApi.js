@@ -14,12 +14,16 @@ const { EmbedBuilder } = require("discord.js")
 // as a devDependency, and Node 16 has no global fetch.
 const fetch = require("node-fetch")
 
-// fetch() that gives up after `ms` milliseconds (works on Node 16 too).
+// fetch() + reading the body, all under ONE timeout (works on Node 16 too). The timer stays armed while the
+// body downloads, so a server that sends headers and then stalls can't hang the bot.
+// Resolves { ok, status, text }.
 async function fetchWithTimeout(url, init = {}, ms = 10000) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), ms)
   try {
-    return await fetch(url, { ...init, signal: controller.signal })
+    const res = await fetch(url, { ...init, signal: controller.signal })
+    const text = await res.text()
+    return { ok: res.ok, status: res.status, text }
   } catch (err) {
     if (err.name === "AbortError") throw new Error(`timed out after ${ms / 1000}s`)
     throw err
@@ -28,11 +32,25 @@ async function fetchWithTimeout(url, init = {}, ms = 10000) {
   }
 }
 
+/** Rejects with a timeout error if `promise` takes longer than `ms`, so a command can always answer. */
+function withDeadline(promise, ms) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`timed out after ${ms / 1000}s`)
+      err.deadline = true
+      reject(err)
+    }, ms)
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
 const USER_AGENT = "animalbot-discord-bot/1.0 (flight status command)"
 
 // airplanes.live is not listed: it stopped serving non-feeders (403 "API key invalid").
+// adsb.lol is not listed either, because it did not work for this bot's host. Add it back here to use it as a fallback:
+//   { name: "adsb.lol", base: "https://api.adsb.lol/v2", gapMs: 1100 },
 const SOURCES = [
-  { name: "adsb.lol", base: "https://api.adsb.lol/v2", gapMs: 1100 },
   { name: "adsb.fi", base: "https://opendata.adsb.fi/api/v2", gapMs: 1100 },
 ]
 
@@ -103,7 +121,11 @@ function getJson(url, queueKey, gapMs, init = {}) {
       err.status = res.status
       throw err
     }
-    return res.json()
+    try {
+      return JSON.parse(res.text)
+    } catch (e) {
+      throw new Error(`bad JSON: ${res.text.slice(0, 60).replace(/\s+/g, " ")}`)
+    }
   })
 }
 
@@ -149,7 +171,7 @@ function loadAirlineDb() {
       const res = await fetchWithTimeout(OPENFLIGHTS_AIRLINES_URL, { headers: { "User-Agent": USER_AGENT } }, 15000)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const map = new Map()
-      for (const line of (await res.text()).split("\n")) {
+      for (const line of res.text.split("\n")) {
         // id, name, alias, iata, icao, callsign, country, active
         const f = parseCsvLine(line)
         if (f.length < 8) continue
@@ -450,6 +472,7 @@ function buildFlightEmbed(info, opts = {}) {
 }
 
 module.exports = {
+  withDeadline,
   parseFlightInput,
   resolveCallsigns,
   fetchAircraft,
