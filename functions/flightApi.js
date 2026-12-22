@@ -550,6 +550,35 @@ function destinationPoint(lat, lon, bearingDeg, km) {
 
 const validPoint = (p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lon)
 
+/** Signed difference between two compass headings, -180..180 (positive = a right turn from `from` to `to`). */
+function headingDelta(from, to) {
+  return ((((to - from) % 360) + 540) % 360) - 180
+}
+
+/**
+ * The route { o, d, total } if both airports have coordinates AND the plane is plausibly on it.
+ * The route comes from a callsign database and can be wrong (reused callsigns, diversions); a plane far
+ * from the line between the two airports is treated as "route unknown" instead of drawing nonsense.
+ */
+function plausibleRoute(routeObj, plane) {
+  if (!routeObj || !validPoint(routeObj.originPos) || !validPoint(routeObj.destPos) || !validPoint(plane)) return null
+  const o = routeObj.originPos
+  const d = routeObj.destPos
+  const total = distanceKm(o, d)
+  const via = distanceKm(o, plane) + distanceKm(plane, d)
+  return total > 30 && via <= total * 1.35 + 100 ? { o, d, total } : null
+}
+
+/** { remainingKm, totalKm, etaMin } to the destination in a straight line, or null when the route isn't usable. */
+function routeProgress(routeObj, lat, lon, gsKt) {
+  const plane = { lat, lon }
+  const r = plausibleRoute(routeObj, plane)
+  if (!r) return null
+  const remainingKm = distanceKm(plane, r.d)
+  const etaMin = Number.isFinite(gsKt) && gsKt >= 100 ? (remainingKm / (gsKt * 1.852)) * 60 : null
+  return { remainingKm, totalKm: r.total, etaMin }
+}
+
 /**
  * Google Static Maps URL for a flight: the plane, an arrow along its heading, the route origin -> destination
  * (flown part in white, remaining part in yellow) and A/B markers. Returns { url, legend }.
@@ -565,14 +594,7 @@ function buildMapUrl(pos, key) {
   const legend = []
   const query = ["size=600x400", "maptype=hybrid"]
 
-  let route = null
-  if (pos.route && validPoint(pos.route.originPos) && validPoint(pos.route.destPos)) {
-    const o = pos.route.originPos
-    const d = pos.route.destPos
-    const total = distanceKm(o, d)
-    const via = distanceKm(o, plane) + distanceKm(plane, d)
-    if (total > 30 && via <= total * 1.35 + 100) route = { o, d, total }
-  }
+  const route = plausibleRoute(pos.route, plane)
 
   const trail = Array.isArray(pos.trail) ? pos.trail.filter(validPoint) : []
   if (route) {
@@ -670,6 +692,11 @@ function fmtRate(rate) {
   return `${rate > 0 ? "▲ +" : "▼ "}${fmtInt(rate)} 英尺/分钟`
 }
 
+function fmtEta(min) {
+  const m = Math.max(1, Math.round(min))
+  return m < 60 ? `${m}分钟` : `${Math.floor(m / 60)}小时${String(m % 60).padStart(2, "0")}分钟`
+}
+
 function fmtAge(sec) {
   if (sec < 90) return `${Math.round(sec)} 秒前`
   if (sec < 5400) return `${Math.round(sec / 60)} 分钟前`
@@ -733,6 +760,14 @@ function buildFlightEmbed(info, opts = {}) {
       fields.push({ name: "航线（估算）", value: route, inline: false })
     }
 
+    const prog = a.alt_baro !== "ground" && lat !== null && lon !== null && route && typeof route === "object"
+      ? routeProgress(route, lat, lon, gs ?? 0)
+      : null
+    if (prog) {
+      fields.push({ name: "距目的地", value: `约 ${fmtInt(prog.remainingKm)} 公里`, inline: true })
+      if (prog.etaMin !== null) fields.push({ name: "预计到达（估算）", value: `约 ${fmtEta(prog.etaMin)}后`, inline: true })
+    }
+
     embed.addFields(fields)
   }
 
@@ -769,6 +804,9 @@ module.exports = {
   fetchRoute,
   fetchPhoto,
   mapFiles,
+  headingDelta,
+  routeProgress,
+  cardinal,
   buildMapUrl,
   destinationPoint,
   distanceKm,

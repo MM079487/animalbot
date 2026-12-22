@@ -1,13 +1,15 @@
 // Keeps polling a flight and posts an embed in a channel whenever something notable happens:
-// taking off, reaching cruise, entering another country's airspace, descending, approaching, landing.
+// taking off, reaching cruise, entering another country's airspace, descending, approaching, landing,
+// plus (see checkEvents) big turns, holding patterns, big altitude changes, rapid climbs/descents,
+// emergency transponder codes, distance-to-destination milestones and a periodic status update.
 //
 // Trackers live in memory, so a bot restart / redeploy stops them (admins can just run /track-flight again).
 
 const { EmbedBuilder } = require("discord.js")
 const api = require("../functions/flightApi")
 
-const POLL_FAST_MS = 30_000      // on the ground, taking off, approaching, or a change is being confirmed
-const POLL_NORMAL_MS = 60_000    // cruising / climbing / descending
+const POLL_FAST_MS = 20_000      // on the ground, taking off, approaching, turning, climbing/descending fast
+const POLL_NORMAL_MS = 45_000    // steady cruise
 const POLL_WAITING_MS = 120_000  // flight not visible yet
 const POLL_LOST_MS = 180_000     // signal lost mid-flight (e.g. over the ocean)
 
@@ -17,6 +19,25 @@ const GIVE_UP_AFTER_LOST_MS = 6 * 3600_000
 const MAX_WAIT_FOR_FLIGHT_MS = 8 * 3600_000
 const MAX_TRACK_MS = 24 * 3600_000
 const STALE_SEC = 300                   // a position older than this counts as "not visible"
+
+// ---- How eagerly extra updates are posted (edit these to taste) ----
+const TURN_DEG = 30                   // post when the heading differs this much from the last posted heading
+const TURN_SETTLED_DEG = 8            // ...once the heading moved less than this since the last poll (turn finished)
+const TURN_MAX_WAIT_POLLS = 3         // ...or after this many polls of still turning
+const TURN_COOLDOWN_MS = 3 * 60_000   // at most one turn update per 3 minutes
+const HOLD_WINDOW_MS = 10 * 60_000    // holding pattern = this much total turning...
+const HOLD_TOTAL_DEG = 330            // ...within the window (about one full circle)
+const HOLD_END_RECENT_DEG = 20        // holding ends when the last 3 minutes turned less than this
+const ALT_STEP_LEVEL_FT = 2000        // altitude change that gets posted while flying level (step climbs)
+const ALT_STEP_CHANGING_FT = 5000     // ...while climbing/descending steadily (so a climb isn't one post per 1000 ft)
+const ALT_CHANGING_FPM = 500          // vertical rate that counts as climbing/descending
+const ALT_MIN_FT = 3000               // no altitude updates when everything is below this (takeoff/landing are covered already)
+const ALT_COOLDOWN_MS = 3 * 60_000
+const RAPID_FPM = 4500                // climbing/descending faster than this is "rapid"
+const RAPID_COOLDOWN_MS = 10 * 60_000
+const DISTANCE_MILESTONES_KM = [1000, 500, 200, 100] // "xxx km to destination"
+const PERIODIC_MS = 20 * 60_000       // status update when nothing else was posted for this long
+const EXTRA_POSTS_PER_HOUR = 15       // cap on turn/altitude/milestone/periodic posts per flight (each one costs a Google map)
 
 const MAX_PER_GUILD = 5
 const MAX_TOTAL = 25
@@ -55,6 +76,7 @@ async function post(t, embed) {
     const files = await api.mapFiles(embed) // adds the Google map image when the embed has a position
     await channel.send({ embeds: [embed], files })
     t.sendFailures = 0
+    t.lastPostAt = Date.now()
   } catch (err) {
     console.error(`flight tracker ${t.key}: couldn't post:`, err.message)
     if (++t.sendFailures >= 3) {
@@ -184,6 +206,186 @@ function landedEmbed(t, ac, note) {
   })
 }
 
+// ---------- extra updates: turns, altitude, emergencies, milestones ----------
+
+const num = (v) => {
+  if (v === null || v === undefined || v === "") return null
+  const n = Number(v)
+  return Number.isFinite(n) ? n : null
+}
+const fmtInt = (n) => Math.round(n).toLocaleString("en-US")
+
+const EMERGENCY_CODES = { "7500": "遭劫持 / 非法干扰", "7600": "无线电通讯失效", "7700": "一般紧急情况" }
+
+function eventEmbed(t, ac, title, description, color) {
+  return api.buildFlightEmbed(snapshot(t, ac, t.phase), { title, description, color })
+}
+
+function canPostExtra(t) {
+  const cutoff = Date.now() - 3600_000
+  t.extraPosts = t.extraPosts.filter((x) => x > cutoff)
+  return t.extraPosts.length < EXTRA_POSTS_PER_HOUR
+}
+
+async function postExtra(t, embed) {
+  t.extraPosts.push(Date.now())
+  await post(t, embed)
+}
+
+/**
+ * Looks at the newest reading for things worth an extra post. Emergencies and rapid climbs/descents are posted
+ * straight away; everything else has cooldowns and an hourly cap, and at most one extra post is made per poll.
+ */
+async function checkEvents(t, ac) {
+  const now = Date.now()
+  const name = nameOf(t)
+  const alt = api.altitudeFt(ac)
+  const gs = num(ac.gs)
+  const rate = num(ac.baro_rate) ?? num(ac.geom_rate)
+  const heading = num(ac.track) ?? num(ac.true_heading) ?? num(ac.mag_heading)
+  const lat = num(ac.lat)
+  const lon = num(ac.lon)
+  t.busy = false
+
+  // 1. Emergency transponder code (always posted, once per code)
+  const squawk = String(ac.squawk || "")
+  if (EMERGENCY_CODES[squawk]) {
+    t.busy = true
+    if (t.lastSquawk !== squawk) {
+      t.lastSquawk = squawk
+      await post(t, eventEmbed(
+        t, ac, `🚨 ${name} 应答机发出紧急代码 ${squawk}`,
+        `代码含义：${EMERGENCY_CODES[squawk]}。\n这只是飞机应答机发出的信号，不一定代表真的发生了紧急情况，也可能是误操作或演练。`,
+        0xe74c3c,
+      ))
+    }
+  } else {
+    t.lastSquawk = null
+  }
+
+  // 2. Rapid climb / descent (two polls in a row, so one noisy reading doesn't count)
+  let posted = false
+  if (alt !== null && alt >= ALT_MIN_FT && rate !== null && Math.abs(rate) >= RAPID_FPM) {
+    t.busy = true
+    t.rapidPolls++
+    if (t.rapidPolls >= 2 && now - t.lastRapidAt >= RAPID_COOLDOWN_MS) {
+      t.lastRapidAt = now
+      posted = true
+      await post(t, eventEmbed(
+        t, ac, `⚠️ ${name} 正在${rate < 0 ? "急速下降" : "急速爬升"}`,
+        `垂直速度 ${rate > 0 ? "+" : ""}${fmtInt(rate)} 英尺/分钟，当前高度 ${fmtInt(alt)} 英尺。`,
+        0xe67e22,
+      ))
+    }
+  } else {
+    t.rapidPolls = 0
+  }
+
+  // 3. Heading: big turns and holding patterns
+  let turn = null
+  let holdStart = null
+  let holdEnd = false
+  if (heading !== null && gs !== null && gs >= 80 && alt !== null && alt >= 500) {
+    if (t.headingRef === null) t.headingRef = heading
+    const step = t.lastHeading === null ? 0 : Math.abs(api.headingDelta(t.lastHeading, heading))
+    t.lastHeading = heading
+    t.headingLog.push({ at: now, step })
+    t.headingLog = t.headingLog.filter((x) => now - x.at <= HOLD_WINDOW_MS)
+    const turned = t.headingLog.reduce((sum, x) => sum + x.step, 0)
+    const recent = t.headingLog.filter((x) => now - x.at <= 3 * 60_000).reduce((sum, x) => sum + x.step, 0)
+
+    if (!t.holding && turned >= HOLD_TOTAL_DEG) {
+      t.holding = true
+      holdStart = turned
+    } else if (t.holding && recent < HOLD_END_RECENT_DEG) {
+      t.holding = false
+      holdEnd = true
+      t.headingRef = heading
+    }
+
+    const dev = api.headingDelta(t.headingRef, heading)
+    if (t.holding) {
+      t.busy = true
+      t.headingRef = heading // no turn posts while circling
+      t.turnPolls = 0
+    } else if (Math.abs(dev) >= TURN_DEG) {
+      t.busy = true
+      t.turnPolls++
+      if (step < TURN_SETTLED_DEG || t.turnPolls >= TURN_MAX_WAIT_POLLS) turn = { dev, from: t.headingRef, to: heading }
+    } else {
+      t.turnPolls = 0
+    }
+  }
+
+  const extra = async (embed) => {
+    posted = true
+    await postExtra(t, embed)
+  }
+
+  if (!posted && holdStart !== null && canPostExtra(t)) {
+    await extra(eventEmbed(
+      t, ac, `🔄 ${name} 正在盘旋（等待航线）`,
+      `过去 ${Math.round(HOLD_WINDOW_MS / 60000)} 分钟内累计转向约 ${fmtInt(holdStart)}°，可能在等待降落或绕飞。盘旋期间我会暂停发布转向更新。`,
+      0x9b59b6,
+    ))
+  }
+  if (!posted && holdEnd && canPostExtra(t)) {
+    await extra(eventEmbed(t, ac, `➡️ ${name} 已结束盘旋`, `现朝向 ${Math.round(heading)}°（${api.cardinal(heading)}）。`, 0x9b59b6))
+  }
+
+  // 4. Big turn
+  if (!posted && turn && now - t.lastTurnAt >= TURN_COOLDOWN_MS && canPostExtra(t)) {
+    t.lastTurnAt = now
+    t.headingRef = turn.to
+    t.turnPolls = 0
+    const deg = Math.round(Math.abs(turn.dev))
+    await extra(eventEmbed(
+      t, ac, `🧭 ${name} 航向改变：${Math.round(turn.from)}° → ${Math.round(turn.to)}°（${turn.dev > 0 ? "右转" : "左转"} ${deg}°）`,
+      `现朝向${api.cardinal(turn.to)}。`,
+      0xe67e22,
+    ))
+  }
+
+  // 5. Big altitude change since the last altitude we posted
+  if (alt !== null) {
+    if (t.altRef === null) t.altRef = alt
+    const changing = rate !== null && Math.abs(rate) >= ALT_CHANGING_FPM
+    if (changing) t.busy = true
+    const diff = alt - t.altRef
+    const stepFt = changing ? ALT_STEP_CHANGING_FT : ALT_STEP_LEVEL_FT
+    if (!posted && Math.abs(diff) >= stepFt && Math.max(alt, t.altRef) >= ALT_MIN_FT && now - t.lastAltAt >= ALT_COOLDOWN_MS && canPostExtra(t)) {
+      const from = t.altRef
+      t.altRef = alt
+      t.lastAltAt = now
+      await extra(eventEmbed(
+        t, ac, `${diff > 0 ? "⬆️" : "⬇️"} ${name} 高度${diff > 0 ? "上升" : "下降"}：${fmtInt(from)} → ${fmtInt(alt)} 英尺（${diff > 0 ? "+" : "-"}${fmtInt(Math.abs(diff))}）`,
+        changing ? `仍在${rate > 0 ? "爬升" : "下降"}，垂直速度 ${rate > 0 ? "+" : ""}${fmtInt(rate)} 英尺/分钟。` : "已改平。",
+        diff > 0 ? 0x3498db : 0xf1c40f,
+      ))
+    }
+  }
+
+  // 6. Distance-to-destination milestones (only with a usable route; each one at most once)
+  if (t.route && lat !== null && lon !== null) {
+    const prog = api.routeProgress(t.route, lat, lon, gs)
+    if (prog) {
+      const crossed = DISTANCE_MILESTONES_KM.filter((m) => prog.remainingKm <= m && !t.doneMilestones.has(m))
+      if (crossed.length) {
+        crossed.forEach((m) => t.doneMilestones.add(m))
+        const target = Math.min(...crossed)
+        if (!posted && prog.totalKm > target * 1.5 && canPostExtra(t)) {
+          await extra(eventEmbed(t, ac, `🎯 ${name} 距离目的地约 ${fmtInt(prog.remainingKm)} 公里`, undefined, 0x2ecc71))
+        }
+      }
+    }
+  }
+
+  // 7. Nothing else for a while: a plain status update
+  if (!posted && now - t.lastPostAt >= PERIODIC_MS && canPostExtra(t)) {
+    await extra(eventEmbed(t, ac, `📍 ${name} 定期更新`, `距上次更新已过 ${formatDuration(now - t.lastPostAt)}，这段时间没有重大变化。`, 0x1abc9c))
+  }
+}
+
 async function handleSighting(t, found) {
   const ac = found.aircraft
   t.source = found.source
@@ -241,6 +443,8 @@ async function handleSighting(t, found) {
       if (!t.hasFlown) { t.hasFlown = true; t.airborneSince = Date.now() }
       if (ANNOUNCE.has(confirmed) && RANK[confirmed] > t.maxRank) {
         await post(t, api.buildFlightEmbed(snapshot(t, ac, confirmed), { title: ANNOUNCE_TEXT[confirmed](nameOf(t)) }))
+        t.altRef = api.altitudeFt(ac)
+        t.lastAltAt = Date.now()
       }
     }
     if (RANK[confirmed] !== undefined) t.maxRank = Math.max(t.maxRank, RANK[confirmed])
@@ -257,6 +461,8 @@ async function handleSighting(t, found) {
       color: 0x3498db,
     }))
   }
+
+  if (AIRBORNE.has(t.phase) && !t.stopped) await checkEvents(t, ac)
 }
 
 async function handleMiss(t) {
@@ -287,7 +493,7 @@ async function handleMiss(t) {
 }
 
 function nextDelay(t) {
-  if (t.phase === "ground" || t.phase === "takeoff" || t.phase === "approach" || t.pending) return POLL_FAST_MS
+  if (t.phase === "ground" || t.phase === "takeoff" || t.phase === "approach" || t.pending || t.busy) return POLL_FAST_MS
   return POLL_NORMAL_MS
 }
 
@@ -347,6 +553,11 @@ async function startTracking(client, { guildId, channelId, userId, parsed, calls
     lastAircraft: null, lastSeenAt: 0, lostNotified: false,
     region: null, regionKnown: false, geoPoint: null, route: null, source: null,
     trail: [], sendFailures: 0, stopped: false, timer: null,
+    // state for checkEvents
+    busy: false, lastPostAt: Date.now(), extraPosts: [], lastSquawk: null,
+    rapidPolls: 0, lastRapidAt: 0,
+    headingRef: null, lastHeading: null, headingLog: [], turnPolls: 0, lastTurnAt: 0, holding: false,
+    altRef: null, lastAltAt: 0, doneMilestones: new Set(),
   }
   trackers.set(key, t) // reserve the slot before awaiting so a double-click can't start two
 
@@ -358,7 +569,7 @@ async function startTracking(client, { guildId, channelId, userId, parsed, calls
       const meta = api.PHASES[t.phase]
       embed = api.buildFlightEmbed(snapshot(t, found.aircraft, t.phase), {
         title: `📡 开始跟踪 ${nameOf(t)} — ${meta.label}`,
-        description: "起飞、进入其他国家领空、到达巡航高度、开始下降和降落时，我会在这里发布更新。",
+        description: "起飞、进入其他国家领空、到达巡航高度、大幅转向、高度明显变化、开始下降和降落时，我会在这里发布更新；出现紧急代码或急速升降也会立即通知。",
       })
     } else {
       embed = notice(
@@ -373,6 +584,7 @@ async function startTracking(client, { guildId, channelId, userId, parsed, calls
     throw err
   }
 
+  t.lastPostAt = Date.now() // the reply to the command counts as the latest update
   const delay = t.lastAircraft ? nextDelay(t) : POLL_WAITING_MS
   t.timer = setTimeout(() => tick(t), delay)
   return { status: "started", embed, visible: !!t.lastAircraft }
